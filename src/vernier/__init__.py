@@ -1,0 +1,22 @@
+"""VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper & Quantifier."""
+from __future__ import annotations
+
+__version__ = "0.2.0"
+
+from .chemistry import ChemistrySpec, infer_chemistry
+from .pipeline import Vernier
+from ._native_bridge import NativeIndex
+from .quantify import quantify_molecules
+from .gpu_accel import VernierGPUAccelerator, gpu_available
+
+__all__ = [
+    "__version__",
+    "Vernier",
+    "NativeIndex",
+    "ChemistrySpec",
+    "infer_chemistry",
+    "quantify_molecules",
+    "VernierGPUAccelerator",
+    "gpu_available",
+]
+

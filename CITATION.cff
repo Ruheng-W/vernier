@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier"
+message: "If you use VERNIER in your research, please cite it using these metadata."
+type: software
+authors:
+  - given-names: Alexander
+    family-names: Tarashansky
+    affiliation: OpenEvidence
+license: MIT
+version: 0.2.0
+date-released: "2026-12-15"
+repository-code: "https://github.com/openevidence/vernier"
+keywords:
+  - single-cell RNA-seq
+  - splice-aware read alignment
+  - blind chemistry detection
+  - UMI quantification
+  - long-read transcriptomics
+

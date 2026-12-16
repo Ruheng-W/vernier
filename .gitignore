@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.dll
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+*.vidx
+*.h5ad
+*.sam
+*.bam
+*.tsv
+benchmarks/pbmc_1k_v3_vernier_*.h5ad
+

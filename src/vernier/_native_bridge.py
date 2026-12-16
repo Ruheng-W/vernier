@@ -1,0 +1,413 @@
+"""Thin ABI-independent ctypes bridge to VERNIER's native C++20/OpenMP library."""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+import numpy as np
+import scipy.sparse as sp
+
+
+def _find_or_compile_lib() -> Path:
+    pkg_dir = Path(__file__).resolve().parent
+    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    bundled = pkg_dir / f"libvernier{ext}"
+    if bundled.exists():
+        return bundled
+    src_cpp = pkg_dir / "_native" / "vernier_capi.cpp"
+    src_core = pkg_dir / "_native" / "vernier_core.hpp"
+    src_quant = pkg_dir / "_native" / "vernier_quant.hpp"
+    if not src_cpp.exists():
+        raise RuntimeError(f"VERNIER native library missing at {bundled} and source missing at {src_cpp}")
+    h = hashlib.sha256(src_cpp.read_bytes() + src_core.read_bytes() + src_quant.read_bytes()).hexdigest()[:16]
+    cache_base = Path(os.environ.get("VERNIER_CACHE_DIR", Path.home() / ".cache" / "vernier"))
+    try:
+        cache_base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cache_base = Path(tempfile.gettempdir()) / "vernier_cache"
+        cache_base.mkdir(parents=True, exist_ok=True)
+    arch = platform.machine() or "unknown"
+    target = cache_base / f"libvernier_{h}_{arch}{ext}"
+    if target.exists():
+        return target
+    cxx = os.environ.get("CXX", "g++")
+    tmp_out = target.with_suffix(f".{os.getpid()}.tmp{ext}")
+    flags = ["-O3", "-std=c++20", "-shared", "-fPIC"]
+    if platform.machine() in ("x86_64", "AMD64"):
+        flags.append("-march=native")
+    if platform.system() != "Darwin":
+        flags.append("-fopenmp")
+    extra_inc, extra_lib = [], []
+    cxx_full = shutil.which(cxx)
+    prefixes = []
+    if cxx_full:
+        prefixes.append(Path(cxx_full).resolve().parent.parent)
+    if os.environ.get("CONDA_PREFIX"):
+        prefixes.append(Path(os.environ["CONDA_PREFIX"]))
+    for pref in prefixes:
+        if (pref / "include" / "zlib.h").exists():
+            extra_inc.append(f"-I{pref / 'include'}")
+            if (pref / "lib").exists():
+                extra_lib.extend([f"-L{pref / 'lib'}", f"-Wl,-rpath,{pref / 'lib'}"])
+            break
+    cmd = [cxx, *flags, *extra_inc, str(src_cpp), *extra_lib, "-lz", "-o", str(tmp_out)]
+    subprocess.run(cmd, check=True)
+    os.replace(tmp_out, target)
+    return target
+
+
+_LIB: ctypes.CDLL | None = None
+
+
+def get_lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    so_path = _find_or_compile_lib()
+    lib = ctypes.CDLL(str(so_path))
+    lib.vernier_create.restype = ctypes.c_void_p
+    lib.vernier_destroy.argtypes = [ctypes.c_void_p]
+    lib.vernier_build.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+    lib.vernier_build.restype = ctypes.c_int
+    lib.vernier_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.vernier_save.restype = ctypes.c_int
+    lib.vernier_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.vernier_load.restype = ctypes.c_int
+    lib.vernier_stats_json.argtypes = [ctypes.c_void_p]
+    lib.vernier_stats_json.restype = ctypes.c_char_p
+    lib.vernier_export_gene_meta.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.vernier_export_gene_meta.restype = ctypes.c_int
+    lib.vernier_get_genes_blob.argtypes = [ctypes.c_void_p]
+    lib.vernier_get_genes_blob.restype = ctypes.c_char_p
+    lib.vernier_get_txs_blob.argtypes = [ctypes.c_void_p]
+    lib.vernier_get_txs_blob.restype = ctypes.c_char_p
+    lib.vernier_probe_fastq_mappability.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    lib.vernier_probe_fastq_mappability.restype = ctypes.c_double
+    lib.vernier_align_fastq.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
+    ]
+    lib.vernier_align_fastq.restype = ctypes.c_char_p
+    lib.vernier_map_and_quantify_paired.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p,
+    ]
+    lib.vernier_map_and_quantify_paired.restype = ctypes.c_char_p
+    lib.vernier_map_and_quantify_long.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_int,
+    ]
+    lib.vernier_map_and_quantify_long.restype = ctypes.c_char_p
+    lib.vernier_get_quant_obs.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int64)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int64)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+    ]
+    lib.vernier_get_quant_csr.argtypes = [
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int64)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+    ]
+    lib.vernier_clear_quant.argtypes = [ctypes.c_void_p]
+    lib.vernier_cpu_lookup_kmers.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.vernier_get_gpu_ptrs.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint64)), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
+    ]
+    _LIB = lib
+    return lib
+
+
+def _parse_json_or_raise(raw: bytes) -> dict:
+    d = json.loads(raw.decode())
+    if "error" in d:
+        raise RuntimeError(f"VERNIER native error: {d['error']}")
+    return d
+
+
+class NativeIndex:
+    """Managed handle to a native C++20 VERNIER v0.2.0 index."""
+
+    def __init__(self) -> None:
+        self._lib = get_lib()
+        self._h = self._lib.vernier_create()
+        if not self._h:
+            raise RuntimeError("Failed to allocate NativeIndex")
+
+    def __del__(self) -> None:
+        if getattr(self, "_h", None):
+            try:
+                self._lib.vernier_destroy(self._h)
+            except Exception:
+                pass
+            self._h = None
+
+    def build(self, fasta_path: str | Path, gtf_path: str | Path, n_threads: int = 0) -> dict:
+        rc = self._lib.vernier_build(self._h, str(fasta_path).encode(), str(gtf_path).encode(), int(n_threads))
+        if rc != 0:
+            raise RuntimeError(f"VERNIER index build failed (rc={rc})")
+        self._cached_meta = None
+        return self.stats()
+
+    def save(self, path: str | Path) -> None:
+        rc = self._lib.vernier_save(self._h, str(path).encode())
+        if rc != 0:
+            raise RuntimeError(f"Failed to save VERNIER index to {path}")
+
+    def load(self, path: str | Path) -> dict:
+        rc = self._lib.vernier_load(self._h, str(path).encode())
+        if rc != 0:
+            raise RuntimeError(f"Failed to load VERNIER index from {path}")
+        self._cached_meta = None
+        return self.stats()
+
+    def stats(self) -> dict:
+        return _parse_json_or_raise(self._lib.vernier_stats_json(self._h))
+
+    def probe_mappability(self, fq_path: str | Path, max_reads: int = 400) -> float:
+        val = float(self._lib.vernier_probe_fastq_mappability(self._h, str(fq_path).encode(), int(max_reads)))
+        if val < 0.0:
+            raise RuntimeError(f"Failed to probe FASTQ mappability: {fq_path}")
+        return val
+
+    def load_gene_and_tx_metadata(self):
+        if hasattr(self, "_cached_meta") and self._cached_meta is not None:
+            return self._cached_meta
+        import io, pandas as pd
+        gb = self._lib.vernier_get_genes_blob(self._h).decode()
+        tb = self._lib.vernier_get_txs_blob(self._h).decode()
+        var_df = pd.read_csv(
+            io.StringIO(gb), sep="\t", header=None,
+            names=["gene_id", "gene_name", "chrom", "strand"],
+            dtype={"gene_id": str, "gene_name": str, "chrom": str, "strand": np.int8},
+        )
+        var_df.index = var_df["gene_id"].values
+        txs = tb.splitlines()
+        self._cached_meta = (var_df, txs)
+        return var_df, txs
+
+    def get_zero_copy_tables(self) -> dict:
+        bits_p = ctypes.POINTER(ctypes.c_uint64)()
+        bkt_p = ctypes.POINTER(ctypes.c_uint32)()
+        fp_p = ctypes.POINTER(ctypes.c_uint8)()
+        poff_p = ctypes.POINTER(ctypes.c_uint32)()
+        post_p = ctypes.POINTER(ctypes.c_uint32)()
+        bits_n, bkt_n, fp_n, poff_n, post_n = (ctypes.c_uint64() for _ in range(5))
+        k_o, s_o, t_o, u64_o = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        bkt_m = ctypes.c_uint32()
+        self._lib.vernier_get_gpu_ptrs(
+            self._h,
+            ctypes.byref(bits_p), ctypes.byref(bits_n),
+            ctypes.byref(bkt_p), ctypes.byref(bkt_n),
+            ctypes.byref(fp_p), ctypes.byref(fp_n),
+            ctypes.byref(poff_p), ctypes.byref(poff_n),
+            ctypes.byref(post_p), ctypes.byref(post_n),
+            ctypes.byref(k_o), ctypes.byref(s_o), ctypes.byref(t_o), ctypes.byref(bkt_m), ctypes.byref(u64_o),
+        )
+        if u64_o.value != 0:
+            raise NotImplementedError("GPU syncmer lookup currently requires a 32-bit coordinate index (<= 4.29 Gbp).")
+        return {
+            "k": k_o.value, "s": s_o.value, "t": t_o.value, "bkt_mask": bkt_m.value,
+            "genome_bits": np.ctypeslib.as_array(bits_p, shape=(bits_n.value,)),
+            "bucket_start": np.ctypeslib.as_array(bkt_p, shape=(bkt_n.value,)),
+            "fp_arr": np.ctypeslib.as_array(fp_p, shape=(fp_n.value,)),
+            "post_off": np.ctypeslib.as_array(poff_p, shape=(poff_n.value,)),
+            "postings": np.ctypeslib.as_array(post_p, shape=(post_n.value,)),
+        }
+
+    def cpu_lookup_kmers(self, kmers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        arr = np.ascontiguousarray(kmers, dtype=np.uint64)
+        n = arr.shape[0]
+        po = np.empty(n, dtype=np.uint32)
+        cnt = np.empty(n, dtype=np.uint32)
+        self._lib.vernier_cpu_lookup_kmers(
+            self._h,
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            ctypes.c_uint64(n),
+            po.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        )
+        return po, cnt
+
+    def align_fastq(
+        self, fq_path: str | Path, out_tsv: str | Path,
+        protocol_strand: int = 99, max_reads: int = 0, n_threads: int = 0
+    ) -> dict:
+        res = self._lib.vernier_align_fastq(
+            self._h, str(fq_path).encode(), str(out_tsv).encode(),
+            int(protocol_strand), ctypes.c_uint64(max_reads), int(n_threads)
+        )
+        return _parse_json_or_raise(res)
+
+    def _extract_native_anndata(self, genes_meta, txs_meta, umi_m_eff: float):
+        import anndata as ad
+        import pandas as pd
+
+        n_obs = ctypes.c_uint64()
+        obs_blob = ctypes.c_char_p()
+        r_p = ctypes.POINTER(ctypes.c_int64)()
+        u_p = ctypes.POINTER(ctypes.c_float)()
+        g_p = ctypes.POINTER(ctypes.c_int64)()
+        pep_p = ctypes.POINTER(ctypes.c_float)()
+        pc_p = ctypes.POINTER(ctypes.c_float)()
+        self._lib.vernier_get_quant_obs(
+            self._h, ctypes.byref(n_obs), ctypes.byref(obs_blob),
+            ctypes.byref(r_p), ctypes.byref(u_p), ctypes.byref(g_p),
+            ctypes.byref(pep_p), ctypes.byref(pc_p),
+        )
+        n = int(n_obs.value)
+        cells = obs_blob.value.decode().splitlines() if (n > 0 and obs_blob.value) else []
+
+        def pull_csr(which: int) -> sp.csr_matrix:
+            nr, nc, nnz = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint64()
+            ip_p = ctypes.POINTER(ctypes.c_int64)()
+            ix_p = ctypes.POINTER(ctypes.c_int32)()
+            dt_p = ctypes.POINTER(ctypes.c_float)()
+            self._lib.vernier_get_quant_csr(
+                self._h, which, ctypes.byref(nr), ctypes.byref(nc), ctypes.byref(nnz),
+                ctypes.byref(ip_p), ctypes.byref(ix_p), ctypes.byref(dt_p),
+            )
+            nrows, ncols, nz = int(nr.value), int(nc.value), int(nnz.value)
+            if nrows == 0 or nz == 0:
+                return sp.csr_matrix((nrows, ncols), dtype=np.float32)
+            indptr = np.ctypeslib.as_array(ip_p, shape=(nrows + 1,)).copy()
+            indices = np.ctypeslib.as_array(ix_p, shape=(nz,)).copy()
+            data = np.ctypeslib.as_array(dt_p, shape=(nz,)).copy()
+            return sp.csr_matrix((data, indices, indptr), shape=(nrows, ncols))
+
+        X_tot = pull_csr(0)
+        X_spl = pull_csr(1)
+        X_uns = pull_csr(2)
+        X_amb = pull_csr(3)
+        X_iso = pull_csr(4)
+
+        if n > 0:
+            obs_df = pd.DataFrame(
+                {
+                    "n_reads": np.ctypeslib.as_array(r_p, shape=(n,)).copy(),
+                    "n_umis": np.ctypeslib.as_array(u_p, shape=(n,)).copy(),
+                    "n_genes": np.ctypeslib.as_array(g_p, shape=(n,)).copy(),
+                    "mean_pep": np.ctypeslib.as_array(pep_p, shape=(n,)).copy(),
+                    "p_cell": np.ctypeslib.as_array(pc_p, shape=(n,)).copy(),
+                },
+                index=cells,
+            )
+        else:
+            obs_df = pd.DataFrame(columns=["n_reads", "n_umis", "n_genes", "mean_pep", "p_cell"])
+
+        self._lib.vernier_clear_quant(self._h)
+
+        if isinstance(genes_meta, pd.DataFrame):
+            var_df = genes_meta.copy()
+        else:
+            var_df = pd.DataFrame(
+                {"gene_id": [g[0] for g in genes_meta], "gene_name": [g[1] for g in genes_meta],
+                 "chrom": [g[2] for g in genes_meta], "strand": [g[3] for g in genes_meta]},
+                index=[g[0] for g in genes_meta],
+            )
+        adata = ad.AnnData(X=X_tot, obs=obs_df, var=var_df)
+        adata.layers["spliced"] = X_spl
+        adata.layers["unspliced"] = X_uns
+        adata.layers["ambiguous"] = X_amb
+        adata.uns["vernier_isoform_matrix"] = X_iso
+        adata.uns["vernier_tx_ids"] = [t[0] if isinstance(t, tuple) else t for t in txs_meta]
+        adata.uns["vernier_umi_m_eff"] = float(umi_m_eff)
+        return adata
+
+    def map_and_quantify_paired_native(
+        self,
+        r1_paths: list[str | Path],
+        r2_paths: list[str | Path],
+        cb_stream: int,
+        cb_spans: list[tuple[int, int]],
+        umi_span: tuple[int, int] | None,
+        genes_meta,
+        txs_meta,
+        anchor_spec: str = "",
+        whitelist: set[str] | None = None,
+        protocol_strand: int = 99,
+        max_reads: int = 0,
+        n_threads: int = 0,
+        out_sam: str | Path = "",
+    ):
+        r1_s = ";".join(str(p) for p in r1_paths)
+        r2_s = ";".join(str(p) for p in r2_paths)
+        cb_s = ",".join(f"{a}:{b}" for a, b in cb_spans)
+        umi_s = f"{umi_span[0]}:{umi_span[1]}" if umi_span else ""
+        wl_tmp = ""
+        td_ctx = None
+        try:
+            if whitelist is not None:
+                td_ctx = tempfile.TemporaryDirectory()
+                wl_tmp = os.path.join(td_ctx.name, "wl.txt")
+                Path(wl_tmp).write_text("\n".join(sorted(whitelist)) + "\n")
+            res = self._lib.vernier_map_and_quantify_paired(
+                self._h, r1_s.encode(), r2_s.encode(), int(cb_stream),
+                cb_s.encode(), umi_s.encode(), anchor_spec.encode(),
+                wl_tmp.encode(), int(protocol_strand), ctypes.c_uint64(max_reads),
+                int(n_threads), str(out_sam).encode(),
+            )
+            stats = _parse_json_or_raise(res)
+            adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0))
+            return adata, stats
+        finally:
+            if td_ctx is not None:
+                td_ctx.cleanup()
+
+    def map_and_quantify_long_native(
+        self,
+        fq_paths: list[str | Path],
+        anchor_seq: str,
+        cb_len: int,
+        umi_len: int,
+        genes_meta,
+        txs_meta,
+        whitelist: set[str] | None = None,
+        protocol_strand: int = 99,
+        max_reads: int = 0,
+        n_threads: int = 0,
+    ):
+        fq_s = ";".join(str(p) for p in fq_paths)
+        wl_tmp = ""
+        td_ctx = None
+        try:
+            if whitelist is not None:
+                td_ctx = tempfile.TemporaryDirectory()
+                wl_tmp = os.path.join(td_ctx.name, "wl.txt")
+                Path(wl_tmp).write_text("\n".join(sorted(whitelist)) + "\n")
+            res = self._lib.vernier_map_and_quantify_long(
+                self._h, fq_s.encode(), anchor_seq.encode(), int(cb_len), int(umi_len),
+                wl_tmp.encode(), int(protocol_strand), ctypes.c_uint64(max_reads), int(n_threads),
+            )
+            stats = _parse_json_or_raise(res)
+            adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0))
+            return adata, stats
+        finally:
+            if td_ctx is not None:
+                td_ctx.cleanup()
+
