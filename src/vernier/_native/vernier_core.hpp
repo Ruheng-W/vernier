@@ -845,56 +845,42 @@ static inline double dinuc_entropy(const std::string& seq) {
 }
 
 static inline std::string eulerian_dinuc_shuffle(const std::string& seq, uint64_t seed) {
-    if (seq.size() < 4) return seq;
-    std::array<std::vector<uint8_t>, 4> adj;
-    int first = -1, last = -1;
-    std::vector<size_t> valid_pos;
-    valid_pos.reserve(seq.size());
-    for (size_t i = 0; i < seq.size(); ++i) {
-        uint8_t b = base2bit(seq[i]);
-        if (b < 4) {
-            if (first < 0) first = b;
-            else adj[last].push_back(b);
-            last = b;
-            valid_pos.push_back(i);
-        }
-    }
-    if (valid_pos.size() < 4) return seq;
+    if (seq.size() <= 3) return seq;
     std::mt19937_64 rng(seed);
-    std::array<uint8_t, 4> last_edge = {255, 255, 255, 255};
-    for (int iter = 0; iter < 16; ++iter) {
-        for (int u = 0; u < 4; ++u) {
-            if (!adj[u].empty() && u != last) {
-                std::shuffle(adj[u].begin(), adj[u].end(), rng);
-                last_edge[u] = adj[u].back();
-            } else last_edge[u] = 255;
-        }
+    std::array<std::vector<uint8_t>, 4> adj;
+    std::vector<uint8_t> bseq; bseq.reserve(seq.size());
+    for (char c : seq) { uint8_t b = base2bit(c); bseq.push_back(b < 4 ? b : 0); }
+    for (size_t i = 0; i + 1 < bseq.size(); ++i) adj[bseq[i]].push_back(bseq[i + 1]);
+    uint8_t last = bseq.back();
+    for (int attempt = 0; attempt < 24; ++attempt) {
+        int last_edge[4] = {-1, -1, -1, -1};
+        for (int v = 0; v < 4; ++v) if (v != last && !adj[v].empty()) last_edge[v] = adj[v][rng() % adj[v].size()];
         bool ok = true;
-        for (int u = 0; u < 4; ++u) {
-            if (u == last || adj[u].empty()) continue;
-            int cur = u, steps = 0;
-            while (cur != last && steps < 6) {
-                if (last_edge[cur] == 255) break;
-                cur = last_edge[cur]; steps++;
+        for (int v = 0; v < 4; ++v) {
+            if (v == last || adj[v].empty()) continue;
+            int cur = v, steps = 0;
+            while (cur != last) { if (last_edge[cur] < 0 || ++steps > 5) { ok = false; break; } cur = last_edge[cur]; }
+            if (!ok) break;
+        }
+        if (ok) {
+            std::array<std::vector<uint8_t>, 4> ord = adj;
+            for (int v = 0; v < 4; ++v) {
+                if (ord[v].empty()) continue;
+                if (last_edge[v] >= 0) {
+                    auto it = std::find(ord[v].begin(), ord[v].end(), static_cast<uint8_t>(last_edge[v]));
+                    if (it != ord[v].end()) std::swap(*it, ord[v].back());
+                    std::shuffle(ord[v].begin(), ord[v].end() - 1, rng);
+                } else std::shuffle(ord[v].begin(), ord[v].end(), rng);
             }
-            if (cur != last) { ok = false; break; }
-        }
-        if (ok) break;
-    }
-    for (int u = 0; u < 4; ++u) {
-        if (adj[u].size() > 1) {
-            if (u != last) std::shuffle(adj[u].begin(), adj[u].end() - 1, rng);
-            else std::shuffle(adj[u].begin(), adj[u].end(), rng);
+            size_t idx[4] = {0, 0, 0, 0};
+            std::string out(bseq.size(), 'A');
+            uint8_t cur = bseq[0]; out[0] = bit2base(cur);
+            for (size_t i = 1; i < bseq.size(); ++i) { uint8_t nxt = ord[cur][idx[cur]++]; out[i] = bit2base(nxt); cur = nxt; }
+            return out;
         }
     }
-    std::array<size_t, 4> ptr = {0, 0, 0, 0};
     std::string out = seq;
-    int cur = first;
-    out[valid_pos[0]] = bit2base(cur);
-    for (size_t i = 1; i < valid_pos.size(); ++i) {
-        if (ptr[cur] < adj[cur].size()) cur = adj[cur][ptr[cur]++];
-        out[valid_pos[i]] = bit2base(cur);
-    }
+    std::shuffle(out.begin(), out.end(), rng);
     return out;
 }
 
