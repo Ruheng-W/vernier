@@ -2,6 +2,7 @@
 
 **Universal zero-tuning-knob single-cell read mapper and quantifier** — unifying blind sequencing-chemistry auto-detection, compact whole-genome splice-aware short- and long-read alignment, native C++20/OpenMP whitelist-free barcode deconvolution and coupled per-cell EM quantification, and direct ambient-preserving handoff into [`Meniscus`](https://github.com/openevidence/meniscus).
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/vernier/blob/main/paper/VERNIER.pdf)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 

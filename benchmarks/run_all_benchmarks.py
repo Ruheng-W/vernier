@@ -735,7 +735,7 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
     numbers["quantification_ablation"] = compute_quantification_ablation()
     if gpu_available() and os.environ.get("VERNIER_SKIP_GPU_BENCH") != "1":
         import fcntl as _fcntl
-        _glk = open("/work/.gpu-bench.lock", "w")
+        _glk = open(os.environ.get("VERNIER_GPU_LOCK", "/tmp/vernier_gpu.lock"), "w")
         try:
             _fcntl.flock(_glk.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
             _got_glk = True
