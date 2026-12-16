@@ -486,3 +486,47 @@ def test_unbarcoded_ont_tso_and_corrupt_umi_rejection(tmp_path):
     assert "UNANCHORED" not in set(ad_lr_bad.obs_names) and ad_lr_bad.X.sum() == 0
     ad_lr_ontq = v.map_and_quantify([lr_ontq], chemistry=lr_spec)
     assert ad_lr_ontq.X.sum() >= 180 and "UNANCHORED" not in set(ad_lr_ontq.obs_names)
+
+
+def test_multilane_cli_matches_concatenated_paired_run(tmp_path):
+    """Multi-lane CLI (`--r1 ... --r2 ...` and comma-separated lanes) produces bit-identical counts to concatenated paired FASTQs."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    idx_path = tmp_path / "mini.vidx"
+    Vernier.from_reference(fa, gtf, n_threads=4, save_index_path=idx_path)
+    rng = random.Random(77)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(20)]
+    l1_r1, l1_r2, l2_r1, l2_r2 = [], [], [], []
+    for i in range(400):
+        cb = cbs[i % 20]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if (i // 20) % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 90)
+        r1 = f"@m{i}\n{cb}{umi}\n+\n{'I'*26}\n"
+        r2 = f"@m{i}\n{tx[off:off+90]}\n+\n{'I'*90}\n"
+        if i < 200:
+            l1_r1.append(r1); l1_r2.append(r2)
+        else:
+            l2_r1.append(r1); l2_r2.append(r2)
+    p_l1_r1, p_l1_r2 = tmp_path / "L1_R1.fq", tmp_path / "L1_R2.fq"
+    p_l2_r1, p_l2_r2 = tmp_path / "L2_R1.fq", tmp_path / "L2_R2.fq"
+    p_all_r1, p_all_r2 = tmp_path / "ALL_R1.fq", tmp_path / "ALL_R2.fq"
+    p_l1_r1.write_text("".join(l1_r1)); p_l1_r2.write_text("".join(l1_r2))
+    p_l2_r1.write_text("".join(l2_r1)); p_l2_r2.write_text("".join(l2_r2))
+    p_all_r1.write_text("".join(l1_r1 + l2_r1)); p_all_r2.write_text("".join(l1_r2 + l2_r2))
+
+    out_cat, out_ml, out_csv = tmp_path / "cat.h5ad", tmp_path / "ml.h5ad", tmp_path / "csv.h5ad"
+    for cmd in [
+        [sys.executable, "-m", "vernier.cli", "map", "--index", str(idx_path), "-o", str(out_cat), "-t", "4", str(p_all_r1), str(p_all_r2)],
+        [sys.executable, "-m", "vernier.cli", "map", "--index", str(idx_path), "-o", str(out_ml), "-t", "4", "--r1", str(p_l1_r1), str(p_l2_r1), "--r2", str(p_l1_r2), str(p_l2_r2)],
+        [sys.executable, "-m", "vernier.cli", "map", "--index", str(idx_path), "-o", str(out_csv), "-t", "4", f"{p_l1_r1},{p_l2_r1}", f"{p_l1_r2},{p_l2_r2}"],
+    ]:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, f"CLI failed: {res.stderr}"
+
+    import anndata as ad
+    a_cat, a_ml, a_csv = ad.read_h5ad(out_cat), ad.read_h5ad(out_ml), ad.read_h5ad(out_csv)
+    assert list(a_cat.obs_names) == list(a_ml.obs_names) == list(a_csv.obs_names)
+    assert np.array_equal(a_cat.X.toarray(), a_ml.X.toarray())
+    assert np.array_equal(a_cat.X.toarray(), a_csv.X.toarray())

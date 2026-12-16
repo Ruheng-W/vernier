@@ -41,13 +41,15 @@ def _find_or_compile_lib() -> Path:
     target = cache_base / f"libvernier_{h}_{arch}{ext}"
     if target.exists():
         return target
-    cxx = os.environ.get("CXX", "g++")
+    cxx = os.environ.get("CXX") or ("clang++" if platform.system() == "Darwin" and not shutil.which("g++") else "g++")
     tmp_out = target.with_suffix(f".{os.getpid()}.tmp{ext}")
     flags = ["-O3", "-std=c++20", "-shared", "-fPIC"]
     if platform.machine() in ("x86_64", "AMD64"):
         flags.append("-march=native")
     if platform.system() != "Darwin":
         flags.append("-fopenmp")
+    else:
+        flags.append("-Wno-unknown-pragmas")
     extra_inc, extra_lib = [], []
     cxx_full = shutil.which(cxx)
     prefixes = []
@@ -156,7 +158,7 @@ def _parse_json_or_raise(raw: bytes) -> dict:
 
 
 class NativeIndex:
-    """Managed handle to a native C++20 VERNIER v0.2.2 index."""
+    """Managed handle to a native C++20 VERNIER v0.2.3 index."""
 
     def __init__(self) -> None:
         self._lib = get_lib()

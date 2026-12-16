@@ -40,7 +40,13 @@ v = Vernier.from_reference("genome.fa", "genes.gtf", n_threads=32, save_index_pa
 # v = Vernier.load_index("grch38.vidx", n_threads=32)
 
 # 2. Zero-flag blind chemistry detection + native C++20 splice-aware mapping & quantification
+#    (Multi-lane paired runs: pass ([lane1_R1, lane2_R1], [lane1_R2, lane2_R2]))
 adata_raw = v.map_and_quantify(["sample_R1.fastq.gz", "sample_R2.fastq.gz"])
+
+# Output count matrices (exact algebraic conservation: X == spliced + unspliced + ambiguous):
+#   - adata_raw.X                                              -> total gene UMIs (exonic + intronic, STARsolo GeneFull-equivalent)
+#   - adata_raw.layers["spliced"] + adata_raw.layers["ambiguous"] -> exonic gene UMIs (STARsolo Gene-equivalent)
+#   - adata_raw.layers["unspliced"]                            -> intronic / nascent pre-mRNA UMIs
 
 # 3. Direct ambient-preserving handoff into Meniscus
 adata_clean = meniscus.Meniscus().fit_transform(adata_raw)
@@ -52,6 +58,8 @@ adata_clean = meniscus.Meniscus().fit_transform(adata_raw)
 vernier index --fasta genome.fa --gtf genes.gtf -o grch38.vidx --threads 32
 vernier detect-chemistry --index grch38.vidx sample_R1.fastq.gz sample_R2.fastq.gz
 vernier map --index grch38.vidx -o counts.h5ad --threads 32 sample_R1.fastq.gz sample_R2.fastq.gz
+# Multi-lane paired-end run (no manual concatenation required):
+vernier map --index grch38.vidx -o counts.h5ad --threads 32 --r1 L1_R1.fastq.gz L2_R1.fastq.gz --r2 L1_R2.fastq.gz L2_R2.fastq.gz
 ```
 
 ---
@@ -88,7 +96,7 @@ All peak memory (`VmHWM`) values are measured in clean subprocesses on the same 
 
 ![Real PBMC 1k v3 concordance against STARsolo EM, runtime/RAM frontier, Meniscus UMAP, and splice layers](figures/fig3_real_pbmc_and_meniscus_handoff.png)
 
-- **Concordance vs `STARsolo (Gene EM + 3M whitelist)` across 1,200 shared cells (zero flags, zero whitelist):** per-cell UMI Pearson **`r = 0.9998`** (`939,368` vs `922,059` UMIs, +1.9%), median per-cell log1p Pearson **`r = 0.9702`**, pseudobulk log1p Pearson **`r = 0.9760`** (`0.9579` two-sided across all expressed genes), Spearman **`0.9426`**.
+- **Concordance vs `STARsolo (Gene EM + 3M whitelist)` across 1,200 shared cells (zero flags, zero whitelist; comparing VERNIER exonic `layers["spliced"] + layers["ambiguous"]` against `STARsolo Gene EM`, while default `adata.X` adds intronic `layers["unspliced"]` matching `STARsolo GeneFull`):** per-cell UMI Pearson **`r = 0.9998`** (`939,368` vs `922,059` UMIs, +1.9%), median per-cell log1p Pearson **`r = 0.9702`**, pseudobulk log1p Pearson **`r = 0.9760`** (`0.9579` two-sided across all expressed genes), Spearman **`0.9426`**.
 - **High-Copy Paralog / Retro-Pseudogene Whole-Run Totals (`VERNIER v0.2.0` vs `STARsolo EM`):** `RPL21`: `2,985` vs `3,566` (`RPL21P16`: `125` vs `104`); `RPL9`: `2,422` vs `2,924` (`RPL9P7`: `271` vs `72`); `RPS2`: `4,109` vs `4,848` (`RPS2P5`: `801` vs `50`); `RPS27`: `4,979` vs `5,128` (`RPS27P4`: `256` vs `41`).
 - **Direct `Meniscus` Handoff:** All **1,214** called PBMCs + **93,848** unfiltered ambient droplets (`95,062` raw droplets total) flow straight into `Meniscus` (`1.23 s`), resolving T cells, NK/cytotoxic T, B cells, plasma cells, CD14/CD16 monocytes, dendritic cells, and platelets with zero subsampling.
 - **Determinism & Layer Conservation:** Verified independently to be bit-exact (`max |X1 - X2| = 0.0`) across thread counts (`1 / 5 / 8 / 16` threads) and full-file random read-order shuffles up to 400,000 PBMC pairs on full GRCh38, with float32 splice-layer conservation `max |spliced + unspliced + ambiguous - X| = 3.1e-5` (`~1e-7` relative).

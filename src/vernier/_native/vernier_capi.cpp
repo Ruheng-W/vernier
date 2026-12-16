@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <queue>
 #include <thread>
 #include <zlib.h>
