@@ -17,9 +17,14 @@ import scipy.sparse as sp
 def _find_or_compile_lib() -> Path:
     pkg_dir = Path(__file__).resolve().parent
     ext = ".dylib" if platform.system() == "Darwin" else ".so"
-    bundled = pkg_dir / f"libvernier{ext}"
-    if bundled.exists():
-        return bundled
+    for candidate in (pkg_dir / "_native" / f"libvernier{ext}", pkg_dir / f"libvernier{ext}"):
+        if candidate.exists():
+            return candidate
+    if os.environ.get("VERNIER_REQUIRE_NATIVE") == "1":
+        raise RuntimeError(
+            f"VERNIER_REQUIRE_NATIVE=1 set, but precompiled native library was not found in {pkg_dir / '_native'}"
+        )
+    bundled = pkg_dir / "_native" / f"libvernier{ext}"
     src_cpp = pkg_dir / "_native" / "vernier_capi.cpp"
     src_core = pkg_dir / "_native" / "vernier_core.hpp"
     src_quant = pkg_dir / "_native" / "vernier_quant.hpp"
@@ -151,7 +156,7 @@ def _parse_json_or_raise(raw: bytes) -> dict:
 
 
 class NativeIndex:
-    """Managed handle to a native C++20 VERNIER v0.2.0 index."""
+    """Managed handle to a native C++20 VERNIER v0.2.2 index."""
 
     def __init__(self) -> None:
         self._lib = get_lib()

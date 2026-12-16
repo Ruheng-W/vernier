@@ -401,3 +401,88 @@ def test_unloaded_index_raises_clean_error_and_cli_help(tmp_path):
     for sub in ("index", "detect-chemistry", "map"):
         res = subprocess.run([sys.executable, "-m", "vernier.cli", sub, "--help"], capture_output=True, text=True)
         assert res.returncode == 0, f"CLI subcommand {sub} --help failed: {res.stderr}"
+
+
+def test_unbarcoded_ont_tso_and_corrupt_umi_rejection(tmp_path):
+    """Unbarcoded ONT Smart-seq2 TSO returns long_read_no_cb, and paired/long-read all-N, partial-N, single-cycle-N, and Q=2 UMIs are cleanly rejected while real ONT Q=10-12 UMIs survive."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(2026)
+
+    tso = "GGTATCAACGCAGAGTGAATGGG"
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    ont_fq = tmp_path / "smartseq_ont.fq"
+    lines = []
+    for i in range(400):
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        pad = ("ACGT" * 6 + "TTTTTT") if (i % 20 == 0) else ""
+        seq = tso + pad + tx
+        lines.append(f"@ont{i}\n{seq}\n+\n{'I' * len(seq)}\n")
+    ont_fq.write_text("".join(lines))
+    spec_ont = v.detect_chemistry([ont_fq])
+    assert spec_ont.mode == "long_read_no_cb" and spec_ont.cb_len == 0 and spec_ont.umi_len == 0
+
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(20)]
+    def _make_pair(name, r1_fn, q1_fn):
+        p1, p2 = tmp_path / f"{name}_1.fq", tmp_path / f"{name}_2.fq"
+        l1, l2 = [], []
+        for i in range(400):
+            cb = cbs[i % 20]
+            umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+            tx = g1_tx if (i // 20) % 2 == 0 else g2_tx
+            off = rng.randrange(0, len(tx) - 90)
+            s1 = r1_fn(i, cb, umi); q1 = q1_fn(i, s1)
+            l1.append(f"@r{i}\n{s1}\n+\n{q1}\n")
+            l2.append(f"@r{i}\n{tx[off:off+90]}\n+\n{'I'*90}\n")
+        p1.write_text("".join(l1)); p2.write_text("".join(l2))
+        return p1, p2
+
+    p1_n10, p2_n10 = _make_pair("n10", lambda i, cb, u: cb + "N" * 10, lambda i, s: "I" * len(s))
+    sp_n10 = v.detect_chemistry([p1_n10, p2_n10]); ad_n10 = v.map_and_quantify([p1_n10, p2_n10])
+    assert sp_n10.cb_len == 16 and sp_n10.umi_len == 10 and ad_n10.X.sum() == 0
+
+    p1_n5, p2_n5 = _make_pair("n5", lambda i, cb, u: cb + "N" * 5, lambda i, s: "I" * len(s))
+    sp_n5 = v.detect_chemistry([p1_n5, p2_n5]); ad_n5 = v.map_and_quantify([p1_n5, p2_n5])
+    assert sp_n5.cb_len == 16 and sp_n5.umi_len == 5 and ad_n5.X.sum() == 0
+
+    p1_n20, p2_n20 = _make_pair("n20", lambda i, cb, u: cb + "N" * 20, lambda i, s: "I" * len(s))
+    sp_n20 = v.detect_chemistry([p1_n20, p2_n20]); ad_n20 = v.map_and_quantify([p1_n20, p2_n20])
+    assert sp_n20.cb_len == 16 and sp_n20.umi_len == 20 and ad_n20.X.sum() == 0
+
+    p1_c4, p2_c4 = _make_pair("c4", lambda i, cb, u: cb + u[:4] + "N" + u[5:], lambda i, s: "I" * len(s))
+    sp_c4 = v.detect_chemistry([p1_c4, p2_c4]); ad_c4 = v.map_and_quantify([p1_c4, p2_c4])
+    assert sp_c4.cb_len == 16 and sp_c4.umi_len == 10 and ad_c4.X.sum() == 0
+
+    p1_p50, p2_p50 = _make_pair("p50", lambda i, cb, u: cb + ("N" * 10 if i % 2 == 0 else u), lambda i, s: "I" * len(s))
+    sp_p50 = v.detect_chemistry([p1_p50, p2_p50]); ad_p50 = v.map_and_quantify([p1_p50, p2_p50])
+    assert sp_p50.cb_len == 16 and sp_p50.umi_len == 10 and ad_p50.n_obs <= 25 and 150 <= ad_p50.X.sum() <= 210
+
+    p1_q2, p2_q2 = _make_pair("q2", lambda i, cb, u: cb + u, lambda i, s: "I" * 16 + "#" * 10)
+    sp_q2 = v.detect_chemistry([p1_q2, p2_q2]); ad_q2 = v.map_and_quantify([p1_q2, p2_q2])
+    assert sp_q2.cb_len == 16 and sp_q2.umi_len == 10 and ad_q2.X.sum() == 0
+
+    anc = "CTACACGACGCTCTTCCGATCT"
+    lr_bad = tmp_path / "lr_bad.fq"
+    lr_ontq = tmp_path / "lr_ontq.fq"
+    lb_lines, lq_lines = [], []
+    for i in range(200):
+        cb = cbs[i % 20]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if (i // 20) % 2 == 0 else g2_tx
+        body_ok = anc + cb + umi + "TTTTTTTTTTTT" + tx
+        body_n = anc + cb + ("N" * 10) + "TTTTTTTTTTTT" + tx
+        if i % 2 == 0:
+            lb_lines.append(f"@b{i}\n{body_n}\n+\n{'I' * len(body_n)}\n")
+        else:
+            q_bad = "I" * (len(anc) + 16) + "#" * 10 + "I" * (len(body_ok) - len(anc) - 26)
+            lb_lines.append(f"@b{i}\n{body_ok}\n+\n{q_bad}\n")
+        q_ont = "+" * len(body_ok)
+        lq_lines.append(f"@q{i}\n{body_ok}\n+\n{q_ont}\n")
+    lr_bad.write_text("".join(lb_lines)); lr_ontq.write_text("".join(lq_lines))
+    from vernier.chemistry import ChemistrySpec
+    lr_spec = ChemistrySpec(mode="long_read_single", cb_stream=0, cdna_stream=0, cb_len=16, umi_len=10, anchor_seq=anc, anchor_relative=True)
+    ad_lr_bad = v.map_and_quantify([lr_bad], chemistry=lr_spec)
+    assert "UNANCHORED" not in set(ad_lr_bad.obs_names) and ad_lr_bad.X.sum() == 0
+    ad_lr_ontq = v.map_and_quantify([lr_ontq], chemistry=lr_spec)
+    assert ad_lr_ontq.X.sum() >= 180 and "UNANCHORED" not in set(ad_lr_ontq.obs_names)

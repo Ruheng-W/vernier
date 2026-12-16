@@ -27,7 +27,7 @@ pip install "vernier-sc[meniscus]"   # direct Meniscus preprocessing handoff
 pip install "vernier-sc[gpu]"        # optional PyTorch CUDA lookup accelerator
 ```
 
-*Requires a C++20 compiler (`g++` or `clang++`) and `zlib` headers for first-import compilation of the native library into a user-writable per-architecture cache (`~/.cache/vernier`).*
+*Prebuilt ABI-independent (`py3-none-*`, Python 3.10–3.14+) C++20 native wheels are published for Linux (`x86_64`, `aarch64`, `manylinux_2_28` with multi-core OpenMP) and macOS (`arm64`, `x86_64`, portable single-threaded) — no local C++ compiler required. Installing from source sdist compiles cleanly with any C++20 compiler and `zlib` headers.*
 
 ### Python API (Raw FASTQs → `VERNIER` → `Meniscus`)
 
@@ -115,6 +115,14 @@ All peak memory (`VmHWM`) values are measured in clean subprocesses on the same 
 
 ---
 
+
+### `v0.2.2` Hardening & Precompiled Wheel Updates
+- **Compiler-free `py3-none-*` wheels (`cibuildwheel`):** Bundles compiled C++20 shared libraries (`libvernier.so` with multi-core OpenMP on Linux `x86_64`/`aarch64`; portable single-threaded `libvernier.dylib` on macOS `arm64`/`x86_64`) in ABI-independent `py3-none-*` wheels supporting Python `3.10` through `3.14+` with zero local C++ compiler required.
+- **Noisy / unmappable read throughput:** Exact mathematical null-gate short-circuit (`r.score < thr` before per-read Eulerian shuffling), 2-row L1-stack banded extension, single-binary-search splice range queries, Karlin–Altschul `log2(G)` annotation skip, and scale-invariant anchored-exon gating (`>= k + 2` aligned bases or `>= 3` blocks) before 70–80 kb de-novo scans — cutting 6.98M-read mouse Drop-seq (`SRR10480062`, 16.4% mapped, 16 threads) from `530.8 s` to `~81 s`.
+- **Unbarcoded long-read TSO protection:** Long-read barcoded cassette inference requires adapter-to-poly-T spacer yield `>= 35%` and concentrated cassette length `IQR <= 6 bp`, classifying unbarcoded ONT Smart-seq2 (`SRR37405342`) cleanly as `long_read_no_cb` (`1` sample, `0` fake barcodes).
+- **Information-theoretic `'N'` handling & corrupt UMI rejection:** Treats ambiguous `'N'` bases as a uniform 2-bit prior in chemistry entropy and `0.25` background in cross-locus agreement (preserving UMI layout under arbitrary all-`N` lengths, partial `'N'` fractions, or single failed cycles), and rejects paired or anchored long reads carrying any `'N'` in the UMI or mean per-base Phred error `>= 0.35` (rejecting 100% of all-`N` and `Q = 2` corrupt UMIs while preserving real Nanopore `Q = 7–15` UMIs).
+---
+
 ## Principal Architectural & Algorithmic Constants and Honest Limitations
 
 VERNIER exposes **zero dataset-specific user tuning knobs**: base/indel log-odds substitution scores, splice-site PWMs, intron-length log-densities, protocol strandness, and the Eulerian shuffle null distribution are calibrated automatically from the reference GTF and the input reads themselves. Fixed architectural and algorithmic constants remain in `src/`; the principal ones are:
@@ -122,16 +130,16 @@ VERNIER exposes **zero dataset-specific user tuning knobs**: base/indel log-odds
 | Subsystem | Principal Fixed Constants | Scope / Rationale |
 |---|---|---|
 | **Index layout** | $k = \text{clamp}(\lceil\log_4 G\rceil, 12, 20)$, $s = \lceil k/2\rceil$, $t = \lfloor(k-s)/2\rfloor$, `B_CACHE = 16`, postings cap `128`, L2 pair span `8–48 bp` (cap `48`, heavy range `17–128`), `64 kb` gene bins, `16` build shards | Derived from genome length $G$ and 64-byte cache-line width (`16 × 4 B`); postings cap bounds repeat memory while prioritizing multi-exon genes |
-| **Chaining & alignment** | Chaining penalties (`0.12, 0.65, 0.04, 2.0, 0.06, 2.5, 0.8`), `|dd| <= 35`, `gap_q > 4000`, `max_intron = max(500 kb, 3*p99)`, lookback `128`; splice PWM weight `0.55`, intron offset `-3.0`, soft-clip `0.35/bp`, `gap_ext = -1.1`, multi-exon chain bonus `0.25`, chain cuts `0.78 / 0.62`, max `16` chains / `8` refined, junction bonus `4.5 * min(2, n_junc)`, `mm_window = 0.8 * (match - mismatch)`, band `14–160`, X-drop `25 / 20`, 8-mer bridge (`180 / 70 kb`, scores `22 / 14`), overhang `<= 45 bp` / homopolymer `0.75` / `80 kb` scan (`PWM >= 0`), microexon `6–26 bp`, gene overlap `in_ov <= 10`, `ex_ov >= 15`, `±3 bp` | Applied uniformly across all read lengths (`50 bp–15 kb`) under one single alignment equation |
+| **Chaining & alignment** | Chaining penalties (`0.12, 0.65, 0.04, 2.0, 0.06, 2.5, 0.8`), `|dd| <= 35`, `gap_q > 4000`, `max_intron = max(500 kb, 3*p99)`, lookback `128`; splice PWM weight `0.55`, intron offset `-3.0`, soft-clip `0.35/bp`, `gap_ext = -1.1`, multi-exon chain bonus `0.25`, chain cuts `0.78 / 0.62`, max `16` chains / `8` refined, junction bonus `4.5 * min(2, n_junc)`, `mm_window = 0.8 * (match - mismatch)`, band `14–160`, X-drop `25 / 20`, 8-mer bridge (`180 / 70 kb`, scores `22 / 14`), overhang `<= 45 bp` / homopolymer `0.75` / `80 kb` scan (`PWM >= 0`, anchored exon `>= k + 2` or `>= 3` blocks), microexon `6–26 bp`, gene overlap `in_ov <= 10`, `ex_ov >= 15`, `±3 bp` | Applied uniformly across all read lengths (`50 bp–15 kb`) under one single alignment equation |
 | **Null & pilot calibration** | Min-hash pilot (`1,000` paired / `400` long; `300` error / `250` shuffle reads), `score >= 35`, error clamps (`sub [0.002,0.06]`, `ind [0.0002,0.04]`), strand `>= 0.80` (`>= 20` votes), Gumbel $\alpha = 10^{-3}$ (`6.907`), Karlin–Altschul slope `1.0` + `10.0` bit margin, per-read Eulerian check at $H_2 < 2.8$ or `score < thr + 20` (`+12.0` bit margin) | Single unified Altschul–Erickson Eulerian dinucleotide-shuffle null; zero multi-exit repeat vetoes |
-| **Chemistry & quantification** | Chemistry entropy `1.2 / 1.35`, coverage `0.92`, agreement `0.35–0.60`, adaptive pilot `16k -> 64k -> 160k` (`< 120` pairs); BC parent `>= 10` reads / `20×` prior / LBF (`-4, -15, 1.5, 500`); EM `tol = 1e-3` (`max_iter = 200`); Rényi-2 trigger `> 1% M_eff`; 2-component GMM (`30` iters, `20th/98th` quantiles, `pi=0.05`, sd floors `0.25/0.15`) | Standard information-theoretic & convergence tolerances |
+| **Chemistry & quantification** | Chemistry entropy `1.2 / 1.35`, coverage `0.92`, agreement `0.35–0.60`, adaptive pilot `16k -> 64k -> 160k` (`< 120` pairs), long-read cassette yield `>= 0.35` / `IQR <= 6 bp`, UMI mean Phred error `< 0.35`, `CB <= 1 N`, UMI span `4–24 bp`; BC parent `>= 10` reads / `20×` prior / LBF (`-4, -15, 1.5, 500`); EM `tol = 1e-3` (`max_iter = 200`); Rényi-2 trigger `> 1% M_eff`; 2-component GMM (`30` iters, `20th/98th` quantiles, `pi=0.05`, sd floors `0.25/0.15`) | Standard information-theoretic & convergence tolerances |
 
 ### Honest Limitations
 1. **End-to-end short-read throughput vs incumbents:** At `20.15 s` on 2M PBMC pairs (`32` threads), VERNIER is faster than `kallisto|bustools` (`22.05 s`) and within `1.45×` of `STARsolo` (`13.87 s`) at `6.7×` lower RAM, while transcriptome-only `piscem|alevin-fry` remains `6.1×` faster (`3.32 s`) when base-level splice junctions, novel exons, and long reads are not needed.
 2. **Retro-pseudogene leakage & unspliced false junctions:** Multi-exon-first posting priority resolved `RPL21`/`RPL21P16` cleanly (`2,985 / 125`), while ultra-high-copy families (`RPS2P5: 801`, `RPS27P4: 256`) still show partial leakage; on simulated unspliced intronic reads, VERNIER emits `4.37%` false junctions (`STAR: 0.0%`).
-3. **Reads lacking a UMI inside a UMI library:** Unanchored long reads (`UNANCHORED`) or short R1 reads truncated before the UMI span carry empty UMI `""` and collapse to one molecule per gene per cell.
+3. **Unanchored long reads & corrupt UMIs:** Unanchored long reads (lacking any detected adapter) are assigned to `UNANCHORED` with empty UMI `""`; paired R1 reads truncated before `umi_span` and anchored/paired reads whose UMI contains `'N'` or mean per-base Phred error `>= 0.35` are cleanly rejected.
 4. **GPU scope:** `VernierGPUAccelerator` currently accelerates isolated batch open-syncmer lookup on 32-bit (`<= 4.29 Gbp`) indexes (`bit_exact_parity = True`) and is not yet wired into full chaining/alignment; on 156 Mbp `human_mini`, H100 lookup runs at `0.87×` of 32-core CPU (`30.1 M` vs `34.6 M` lookups/s).
-5. **macOS OpenMP & ultra-large genomes (`> 30 Gbp`):** On macOS, Apple Clang lacks built-in `-fopenmp` (requiring Homebrew LLVM/libomp). 64-bit coordinates support genomes `> 4.29 Gbp`, while 32-bit CSR posting offsets cap total stored postings at $2^{32}$ (~30 Gbp).
+5. **macOS threading & ultra-large genomes (`> 30 Gbp`):** Prebuilt macOS wheels compile cleanly with Apple Clang in portable single-threaded mode (zero external `libomp` dependency); multi-core OpenMP is enabled on Linux wheels and source builds with OpenMP-capable compilers. 64-bit coordinates support genomes `> 4.29 Gbp`, while 32-bit CSR posting offsets cap total stored postings at $2^{32}$ (~30 Gbp).
 
 ---
 

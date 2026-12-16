@@ -1,4 +1,4 @@
-"""High-level VERNIER v0.2.0 API: Reference Indexing, Blind Chemistry Detection, Splice Alignment & Native C++20 Quantification."""
+"""High-level VERNIER v0.2.2 API: Reference Indexing, Blind Chemistry Detection, Splice Alignment & Native C++20 Quantification."""
 from __future__ import annotations
 
 from pathlib import Path

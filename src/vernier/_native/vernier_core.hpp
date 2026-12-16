@@ -22,7 +22,22 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <chrono>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+static inline double omp_get_wtime() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+static inline int omp_get_max_threads() { return 1; }
+static inline int omp_get_thread_num() { return 0; }
+struct omp_lock_t { int dummy; };
+static inline void omp_init_lock(omp_lock_t*) {}
+static inline void omp_set_lock(omp_lock_t*) {}
+static inline void omp_unset_lock(omp_lock_t*) {}
+static inline void omp_destroy_lock(omp_lock_t*) {}
+#endif
 #include <zlib.h>
 
 namespace vernier {
@@ -325,6 +340,21 @@ struct GTFModel {
         if (it == acc_keys.end() || *it != a) return {0, 0};
         size_t i = static_cast<size_t>(it - acc_keys.begin());
         return {acc_off[i], acc_off[i + 1]};
+    }
+
+    inline std::pair<uint32_t, uint32_t> lookup_donor_key_range(uint64_t lo, uint64_t hi) const {
+        auto it = std::lower_bound(donor_keys.begin(), donor_keys.end(), lo);
+        uint32_t i0 = static_cast<uint32_t>(it - donor_keys.begin());
+        uint32_t i1 = i0;
+        while (i1 < donor_keys.size() && donor_keys[i1] <= hi) ++i1;
+        return {i0, i1};
+    }
+    inline std::pair<uint32_t, uint32_t> lookup_acc_key_range(uint64_t lo, uint64_t hi) const {
+        auto it = std::lower_bound(acc_keys.begin(), acc_keys.end(), lo);
+        uint32_t i0 = static_cast<uint32_t>(it - acc_keys.begin());
+        uint32_t i1 = i0;
+        while (i1 < acc_keys.size() && acc_keys[i1] <= hi) ++i1;
+        return {i0, i1};
     }
 
     inline bool region_overlaps_multi_exon_gene(uint64_t r0, uint64_t r1) const {
@@ -981,7 +1011,7 @@ public:
     // Low-RAM Streaming 16-Shard Build
     void build(const std::string& fasta_path, const std::string& gtf_path, int n_threads = 0) {
         unmap_backing();
-        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         double t0 = omp_get_wtime();
 
         genome.load_fasta(fasta_path);
@@ -1878,36 +1908,34 @@ static inline std::tuple<int, int, double> banded_end_extend(
     const bool has_n = genome.has_n(r_lo, uint64_t(rl));
     constexpr int B = 14, W = 2 * B + 1;
     const double NEG = -1e15;
-    thread_local std::vector<double> M, I, D;
-    size_t sz = size_t(ql + 1) * W;
-    M.assign(sz, NEG); I.assign(sz, NEG); D.assign(sz, NEG);
-    auto idx = [&](int i, int j) -> int { int k = (j - i) + B; return (k >= 0 && k < W) ? (i * W + k) : -1; };
-    M[idx(0, 0)] = 0.0;
-    for (int j = 1; j <= std::min(rl, B); ++j) D[idx(0, j)] = sm.gap_open + (j - 1) * sm.gap_ext;
+    double M_prev[W], I_prev[W], D_prev[W], M_cur[W], I_cur[W], D_cur[W];
+    for (int k = 0; k < W; ++k) { M_prev[k] = I_prev[k] = D_prev[k] = NEG; }
+    M_prev[B] = 0.0;
+    for (int j = 1; j <= std::min(rl, B); ++j) D_prev[j + B] = sm.gap_open + (j - 1) * sm.gap_ext;
 
     double best_sc = 0.0; int best_i = 0, best_j = 0;
     for (int i = 1; i <= ql; ++i) {
+        for (int k = 0; k < W; ++k) { M_cur[k] = I_cur[k] = D_cur[k] = NEG; }
         int j_lo = std::max(0, i - B), j_hi = std::min(rl, i + B);
         uint8_t qb = base2bit(dir > 0 ? q[q_anchor + i - 1] : q[q_anchor - i]);
         double row_max = NEG;
         for (int j = j_lo; j <= j_hi; ++j) {
-            int cur = idx(i, j);
-            if (j == 0) { I[cur] = sm.gap_open + (i - 1) * sm.gap_ext; continue; }
-            int up = idx(i - 1, j);
-            if (up >= 0) I[cur] = std::max(M[up] + sm.gap_open, I[up] + sm.gap_ext);
-            int lf = idx(i, j - 1);
-            if (lf >= 0) D[cur] = std::max(M[lf] + sm.gap_open, D[lf] + sm.gap_ext);
-            int dg = idx(i - 1, j - 1);
-            if (dg >= 0) {
-                uint64_t rp = (dir > 0) ? (r_anchor + j - 1) : (r_anchor - j);
-                uint8_t rb = has_n ? genome.get_base_safe(rp) : genome.get_base_fast(rp);
-                M[cur] = std::max({M[dg], I[dg], D[dg]}) + ((qb < 4 && qb == rb) ? sm.match : sm.mismatch);
-            }
-            double sc = std::max({M[cur], I[cur], D[cur]});
+            int k = (j - i) + B;
+            if (j == 0) { I_cur[k] = sm.gap_open + (i - 1) * sm.gap_ext; continue; }
+            int kup = k + 1;
+            if (kup < W) I_cur[k] = std::max(M_prev[kup] + sm.gap_open, I_prev[kup] + sm.gap_ext);
+            if (k > 0) D_cur[k] = std::max(M_cur[k - 1] + sm.gap_open, D_cur[k - 1] + sm.gap_ext);
+            uint64_t rp = (dir > 0) ? (r_anchor + j - 1) : (r_anchor - j);
+            uint8_t rb = has_n ? genome.get_base_safe(rp) : genome.get_base_fast(rp);
+            M_cur[k] = std::max({M_prev[k], I_prev[k], D_prev[k]}) + ((qb < 4 && qb == rb) ? sm.match : sm.mismatch);
+            double sc = std::max({M_cur[k], I_cur[k], D_cur[k]});
             if (sc > row_max) row_max = sc;
             if (sc > best_sc) { best_sc = sc; best_i = i; best_j = j; }
         }
         if (row_max < best_sc - 25.0) break;
+        std::memcpy(M_prev, M_cur, sizeof(M_cur));
+        std::memcpy(I_prev, I_cur, sizeof(I_cur));
+        std::memcpy(D_prev, D_cur, sizeof(D_cur));
     }
     return {best_i, best_j, best_sc};
 }
@@ -1982,7 +2010,8 @@ static inline AlignmentResult refine_chain_splice(
     const GTFModel& gtf,
     const ScoringModel& sm,
     int8_t protocol_strand = 0,
-    bool allow_denovo_scan = true
+    bool allow_denovo_scan = true,
+    uint32_t min_anchored_exon = 18U
 ) {
     AlignmentResult res;
     res.is_rc = is_rc;
@@ -2071,8 +2100,11 @@ static inline AlignmentResult refine_chain_splice(
         }
     }
 
-    // 2b. Terminal long-read 8-mer exon rescue (top 2 chains only)
-    if (allow_denovo_scan && blocks.front().q0 >= 30 && blocks.front().r0 > c_lo + 100) {
+    // 2b. Terminal 8-mer exon rescue (requires anchored exon >= k + 2 aligned bases or >= 3 blocks; avoids 70kb hashing on unextended noise seeds)
+    uint32_t max_blk_2b = 0;
+    for (const auto& b : blocks) max_blk_2b = std::max(max_blk_2b, b.q1 - b.q0);
+    const bool has_anchored_exon = (blocks.size() >= 3 || max_blk_2b >= min_anchored_exon);
+    if (allow_denovo_scan && has_anchored_exon && blocks.front().q0 >= 30 && blocks.front().r0 > c_lo + 100) {
         std::vector<std::tuple<uint32_t, uint32_t, uint64_t, uint64_t>> rec;
         uint64_t rlo = (blocks.front().r0 > c_lo + 70000) ? (blocks.front().r0 - 70000) : (c_lo + 25);
         bridge_local_gap_8mer(q, 0, blocks.front().q0 + 6, genome, rlo, blocks.front().r0 - 20, gtf, rec);
@@ -2085,7 +2117,7 @@ static inline AlignmentResult refine_chain_splice(
         }
         if (!pre.empty()) blocks.insert(blocks.begin(), pre.begin(), pre.end());
     }
-    if (allow_denovo_scan && qlen >= blocks.back().q1 + 30 && blocks.back().r1 + 100 < c_hi) {
+    if (allow_denovo_scan && has_anchored_exon && qlen >= blocks.back().q1 + 30 && blocks.back().r1 + 100 < c_hi) {
         std::vector<std::tuple<uint32_t, uint32_t, uint64_t, uint64_t>> rec;
         uint64_t rhi = std::min(c_hi - 25, blocks.back().r1 + 70000);
         bridge_local_gap_8mer(q, blocks.back().q1 > 6 ? blocks.back().q1 - 6 : blocks.back().q1, qlen, genome, blocks.back().r1 + 20, rhi, gtf, rec);
@@ -2109,7 +2141,7 @@ static inline AlignmentResult refine_chain_splice(
     };
 
     // 3. Poly-A guarded, Bonferroni-calibrated overhang splice rescue
-    auto rescue_left_overhang = [&]() {
+    auto rescue_left_overhang = [&](bool do_denovo) {
         auto& b0 = blocks.front();
         if (b0.q0 < 1 || b0.q0 > 45) return;
         uint32_t oh = b0.q0;
@@ -2140,18 +2172,22 @@ static inline AlignmentResult refine_chain_splice(
         };
 
         // 1. Evaluate O(1) annotated CSR junctions FIRST (resolves ~98% of real spliced reads in < 200 ns!)
-        for (int sh = -10; sh <= 12; ++sh) {
-            int64_t acc64 = int64_t(b0.r0) + sh;
-            if (acc64 < int64_t(c_lo) + 40 || acc64 + 4 >= int64_t(c_hi)) continue;
-            uint64_t acc = static_cast<uint64_t>(acc64);
-            auto [lo_e, hi_e] = gtf.lookup_acc(acc);
-            for (uint32_t ei = lo_e; ei < hi_e; ++ei) {
-                uint64_t d = gtf.acc_donor[ei];
-                if (d >= c_lo + 4 && d < acc) eval_cand(d, acc, true);
+        {
+            uint64_t qlo = (b0.r0 > c_lo + 50) ? (b0.r0 - 10) : (c_lo + 40);
+            uint64_t qhi = std::min<uint64_t>(b0.r0 + 12, (c_hi > 5) ? (c_hi - 5) : 0);
+            if (qlo <= qhi) {
+                auto [ki0, ki1] = gtf.lookup_acc_key_range(qlo, qhi);
+                for (uint32_t ki = ki0; ki < ki1; ++ki) {
+                    uint64_t acc = gtf.acc_keys[ki];
+                    for (uint32_t ei = gtf.acc_off[ki]; ei < gtf.acc_off[ki + 1]; ++ei) {
+                        uint64_t d = gtf.acc_donor[ei];
+                        if (d >= c_lo + 4 && d < acc) eval_cand(d, acc, true);
+                    }
+                }
             }
         }
         // 2. PWM-gated rolling 12-bit de-novo scan (runs ONLY when anchored acceptor PWM >= 0.0 bits -> 15x faster, 0% recall loss!)
-        if (allow_denovo_scan && best_gain <= 0.0 && int(oh) + 8 >= denovo_min_oh) {
+        if (do_denovo && best_gain <= 0.0 && int(oh) + 8 >= denovo_min_oh) {
             for (int sh = -8; sh <= 8; ++sh) {
                 int eff_oh = int(oh) + sh;
                 if (eff_oh < denovo_min_oh || eff_oh > int(oh) + 8 || eff_oh >= int(qlen)) continue;
@@ -2196,7 +2232,7 @@ static inline AlignmentResult refine_chain_splice(
         }
     };
 
-    auto rescue_right_overhang = [&]() {
+    auto rescue_right_overhang = [&](bool do_denovo) {
         auto& bl = blocks.back();
         if (qlen <= bl.q1 || qlen - bl.q1 > 45) return;
         uint32_t oh = qlen - bl.q1;
@@ -2227,18 +2263,22 @@ static inline AlignmentResult refine_chain_splice(
         };
 
         // 1. Evaluate O(1) annotated CSR junctions FIRST!
-        for (int sh = -12; sh <= 10; ++sh) {
-            int64_t d64 = int64_t(bl.r1) + sh;
-            if (d64 < int64_t(c_lo) + 25 || d64 + 40 >= int64_t(c_hi)) continue;
-            uint64_t d = static_cast<uint64_t>(d64);
-            auto [lo_e, hi_e] = gtf.lookup_donor(d);
-            for (uint32_t ei = lo_e; ei < hi_e; ++ei) {
-                uint64_t acc = gtf.donor_acc[ei];
-                if (acc > d && acc + 4 < c_hi) eval_cand(d, acc, true);
+        {
+            uint64_t qlo = (bl.r1 > c_lo + 37) ? (bl.r1 - 12) : (c_lo + 25);
+            uint64_t qhi = std::min<uint64_t>(bl.r1 + 10, (c_hi > 41) ? (c_hi - 41) : 0);
+            if (qlo <= qhi) {
+                auto [ki0, ki1] = gtf.lookup_donor_key_range(qlo, qhi);
+                for (uint32_t ki = ki0; ki < ki1; ++ki) {
+                    uint64_t d = gtf.donor_keys[ki];
+                    for (uint32_t ei = gtf.donor_off[ki]; ei < gtf.donor_off[ki + 1]; ++ei) {
+                        uint64_t a = gtf.donor_acc[ei];
+                        if (a > d && a + 4 < c_hi) eval_cand(d, a, true);
+                    }
+                }
             }
         }
         // 2. PWM-gated rolling 12-bit de-novo scan (runs ONLY when anchored donor PWM >= 0.0 bits -> 15x faster!)
-        if (allow_denovo_scan && best_gain <= 0.0 && int(oh) + 8 >= denovo_min_oh) {
+        if (do_denovo && best_gain <= 0.0 && int(oh) + 8 >= denovo_min_oh) {
             for (int sh = -8; sh <= 8; ++sh) {
                 int64_t eff_qstart = int64_t(bl.q1) + sh, eff_oh = int64_t(qlen) - eff_qstart;
                 if (eff_oh < denovo_min_oh || eff_oh > int64_t(oh) + 8 || eff_qstart < 4) continue;
@@ -2276,8 +2316,12 @@ static inline AlignmentResult refine_chain_splice(
             }
         }
     };
-    rescue_left_overhang();
-    rescue_right_overhang();
+    // O(1) annotated CSR overhang rescue always runs; 80 kb de-novo scan requires an anchored exon (>= k + 2 aligned bases or >= 3 blocks)
+    uint32_t max_blk_oh = 0;
+    for (const auto& b : blocks) max_blk_oh = std::max(max_blk_oh, b.q1 - b.q0);
+    const bool allow_denovo_oh = allow_denovo_scan && (blocks.size() >= 3 || max_blk_oh >= min_anchored_exon);
+    rescue_left_overhang(allow_denovo_oh);
+    rescue_right_overhang(allow_denovo_oh);
 
     // 4. Internal microexon rescue (annotated CSR + de-novo scan)
     for (size_t bi = 0; bi + 1 < blocks.size(); ++bi) {
@@ -2559,7 +2603,9 @@ static inline AlignmentResult refine_chain_splice(
     res.ref_end = (blocks.back().r1 >= chrom_off) ? (blocks.back().r1 - chrom_off) : loc_s;
     res.score = total_score;
     res.splice_strand = (strand_votes > 0) ? 1 : ((strand_votes < 0) ? -1 : 0);
-    gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits);
+    if (res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
+        gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits);
+    }
     return res;
 }
 
@@ -2610,7 +2656,7 @@ static inline AlignmentResult align_read_fast(
         if (tried >= 1 && cc.ch.score < 0.62 * max_ch_sc) continue;
         if (tried >= max_try) break;
         const std::string& q = (cc.dir == 0) ? seq : rc_seq;
-        auto aln = refine_chain_splice(q, cc.dir == 1, cc.ch, idx.genome, idx.gtf, sm, protocol_strand, tried < 2);
+        auto aln = refine_chain_splice(q, cc.dir == 1, cc.ch, idx.genome, idx.gtf, sm, protocol_strand, tried < 2, uint32_t(idx.k) + 2U);
         tried++;
         if (aln.mapped) refined.push_back(std::move(aln));
     }

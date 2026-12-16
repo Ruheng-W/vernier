@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "vernier-sc"
-version = "0.2.1"
+version = "0.2.2"
 description = "Universal zero-tuning-knob single-cell read mapper and quantifier: zero-flag blind chemistry detection, compact low-RAM whole-genome splice-aware short- and long-read alignment, whitelist-free barcode correction, coupled per-cell EM quantification, and direct Meniscus handoff."
 readme = "README.md"
 license = "MIT"
@@ -56,7 +56,7 @@ Issues = "https://github.com/openevidence/vernier/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-vernier = ["_native/*.hpp", "_native/*.cpp"]
+vernier = ["_native/*.hpp", "_native/*.cpp", "_native/libvernier.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

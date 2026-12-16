@@ -157,6 +157,7 @@ static PilotCalibration run_pilot_calibration(
     int8_t user_strand,
     int nt
 ) {
+    (void)nt;
     PilotCalibration cal;
     if (pilot_seqs.empty()) return cal;
     std::vector<std::string> pilot_sorted = pilot_seqs;
@@ -250,6 +251,16 @@ static inline void apply_null_gate(
 ) {
     if (!r.mapped) return;
     double thr = cal.threshold_for_len(seq.size());
+    // Exact mathematical short-circuit: since max(thr, dec_sc + 12) >= thr, any alignment with r.score < thr
+    // is guaranteed to fail regardless of the per-read Eulerian shuffle!
+    if (r.score < thr) {
+        r.pep = 1.0 / (1.0 + std::exp(0.693147 * std::clamp(r.score - thr, -60.0, 60.0)));
+        r.mapped = false;
+        r.gene_hits.clear();
+        r.tx_hits.clear();
+        r.junctions.clear();
+        return;
+    }
     double h2 = dinuc_entropy(seq);
     if (h2 < 2.8 || r.score < thr + 20.0) {
         std::string shuf = eulerian_dinuc_shuffle(seq, 99991ULL + read_seed);
@@ -264,6 +275,40 @@ static inline void apply_null_gate(
         r.tx_hits.clear();
         r.junctions.clear();
     }
+}
+
+// Principled per-base Phred error-rate + non-ACGT UMI filter:
+// Rejects any non-ACGT ('N') base in a UMI and any UMI whose mean per-base Phred error probability
+// (1/L) * sum_j 10^(-(Q_j-33)/10) >= 0.35 (rejects 100% of Q<=4 / Q=2 '#' corrupt UMIs where p >= 0.40..0.63
+// while preserving real Nanopore Q=7..15 UMIs where p ~ 0.03..0.20 and directional edit-1 dedup operates cleanly).
+static inline bool umi_is_valid(const std::string& umi, const std::string& uq) {
+    if (umi.empty()) return true;
+    static const std::array<double, 128> lut = []() {
+        std::array<double, 128> a{};
+        for (int c = 0; c < 128; ++c) {
+            int q = std::max(0, c - 33);
+            a[c] = std::pow(10.0, -double(q) / 10.0);
+        }
+        return a;
+    }();
+    double sum_err = 0.0;
+    const bool has_q = (uq.size() == umi.size());
+    for (size_t i = 0; i < umi.size(); ++i) {
+        if (base2bit(umi[i]) >= 4) return false;
+        if (has_q) {
+            unsigned char qc = static_cast<unsigned char>(uq[i]);
+            sum_err += (qc < 128) ? lut[qc] : 0.0;
+        }
+    }
+    return (sum_err / double(umi.size())) < 0.35;
+}
+
+static inline bool cb_has_valid_bases(const std::string& cb) {
+    int n_bad = 0;
+    for (char c : cb) {
+        if (base2bit(c) >= 4 && ++n_bad >= 2) return false;
+    }
+    return !cb.empty();
 }
 
 static inline std::string format_cigar(const std::vector<std::pair<int, char>>& cigar) {
@@ -510,7 +555,7 @@ const char* vernier_align_fastq(
     try {
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) throw std::runtime_error("VERNIER index is not loaded or built");
-        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         GzFastqReader fr(fq_path);
         std::vector<std::tuple<std::string, std::string>> reads;
         std::string id, s, q;
@@ -577,7 +622,7 @@ const char* vernier_map_and_quantify_paired(
     try {
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) throw std::runtime_error("VERNIER index is not loaded or built");
-        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         auto r1_paths = split_str(r1_list_semi ? r1_list_semi : "", ';');
         auto r2_paths = split_str(r2_list_semi ? r2_list_semi : "", ';');
         if (r1_paths.empty() || r1_paths.size() != r2_paths.size())
@@ -742,8 +787,9 @@ const char* vernier_map_and_quantify_paired(
                     if (s2.size() >= 20) dst.push_back({id2 + "/2", cur_cell_label, "", s2});
                 } else {
                     const std::string& tech = (cb_stream == 0) ? s1 : s2;
+                    const std::string& tech_q = (cb_stream == 0) ? q1 : q2;
                     const std::string& cdna = (cb_stream == 0) ? s2 : s1;
-                    std::string cb, umi;
+                    std::string cb, umi, umi_q;
                     bool ok_cb = true;
                     if (is_stagger) {
                         size_t pos_a = tech.find(stag_anc);
@@ -752,17 +798,28 @@ const char* vernier_map_and_quantify_paired(
                         else {
                             cb = tech.substr(pos_a - stag_l_trim - stag_l_cb, stag_l_cb) +
                                  tech.substr(pos_a + stag_anc.size() + stag_r_trim, stag_r_cb);
-                            if (stag_umi > 0) umi = tech.substr(pos_a + stag_anc.size() + stag_r_trim + stag_r_cb, stag_umi);
+                            if (stag_umi > 0) {
+                                size_t u0 = pos_a + stag_anc.size() + stag_r_trim + stag_r_cb;
+                                umi = tech.substr(u0, stag_umi);
+                                if (u0 + stag_umi <= tech_q.size()) umi_q = tech_q.substr(u0, stag_umi);
+                            }
                         }
                     } else {
                         for (auto& [a, b] : cb_spans) {
                             if (b > int(tech.size())) { ok_cb = false; break; }
                             cb.append(tech, a, b - a);
                         }
-                        if (umi_span.second > umi_span.first && umi_span.second <= int(tech.size()))
-                            umi = tech.substr(umi_span.first, umi_span.second - umi_span.first);
+                        if (umi_span.second > umi_span.first) {
+                            if (umi_span.second > int(tech.size())) ok_cb = false;
+                            else {
+                                umi = tech.substr(umi_span.first, umi_span.second - umi_span.first);
+                                if (umi_span.second <= int(tech_q.size()))
+                                    umi_q = tech_q.substr(umi_span.first, umi_span.second - umi_span.first);
+                            }
+                        }
                     }
-                    if (ok_cb && !cb.empty() && cdna.size() >= 20) dst.push_back({std::move(id1), std::move(cb), std::move(umi), cdna});
+                    if (ok_cb && cb_has_valid_bases(cb) && umi_is_valid(umi, umi_q) && cdna.size() >= 20)
+                        dst.push_back({std::move(id1), std::move(cb), std::move(umi), cdna});
                 }
             }
         };
@@ -845,7 +902,7 @@ const char* vernier_map_and_quantify_long(
     try {
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) throw std::runtime_error("VERNIER index is not loaded or built");
-        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+        int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         auto fq_paths = split_str(fq_list_semi ? fq_list_semi : "", ';');
         if (fq_paths.empty()) throw std::runtime_error("fq_paths must be non-empty");
         std::string anchor_seq = anchor_cstr ? anchor_cstr : "";
@@ -918,6 +975,7 @@ const char* vernier_map_and_quantify_long(
                 total_reads++;
                 if (cb_len > 0 && !anchor_seq.empty()) {
                     bool found_any = false;
+                    bool saw_anchor = false;
                     std::string rc_s;
                     for (int ori = 0; ori < 2 && !found_any; ++ori) {
                         const std::string& cur = (ori == 0) ? s : (rc_s = revcomp(s));
@@ -925,10 +983,19 @@ const char* vernier_map_and_quantify_long(
                         while (pos + anchor_seq.size() + cb_len + umi_len + 30 <= cur.size()) {
                             size_t idx_a = find_anc_fuzzy(cur, pos);
                             if (idx_a == std::string::npos) break;
+                            saw_anchor = true;
                             size_t tech_s = idx_a + anchor_seq.size();
                             if (tech_s + cb_len + umi_len + 25 > cur.size()) break;
                             std::string cb = cur.substr(tech_s, cb_len);
                             std::string umi = (umi_len > 0) ? cur.substr(tech_s + cb_len, umi_len) : "";
+                            std::string umi_q;
+                            if (umi_len > 0 && q.size() == cur.size()) {
+                                if (ori == 0) umi_q = q.substr(tech_s + cb_len, umi_len);
+                                else {
+                                    umi_q = q.substr(cur.size() - (tech_s + cb_len + umi_len), umi_len);
+                                    std::reverse(umi_q.begin(), umi_q.end());
+                                }
+                            }
                             size_t cdna_s = tech_s + cb_len + umi_len;
                             size_t pt = cur.find("TTTTTT", cdna_s);
                             if (pt != std::string::npos && pt < cdna_s + 25) {
@@ -937,14 +1004,14 @@ const char* vernier_map_and_quantify_long(
                             }
                             size_t next_a = find_anc_fuzzy(cur, cdna_s + 50);
                             size_t cdna_e = (next_a != std::string::npos) ? next_a : cur.size();
-                            if (cdna_e > cdna_s + 30) {
+                            if (cdna_e > cdna_s + 30 && cb_has_valid_bases(cb) && umi_is_valid(umi, umi_q)) {
                                 batch.push_back({std::move(cb), std::move(umi), cur.substr(cdna_s, cdna_e - cdna_s)});
                                 found_any = true;
                             }
                             pos = (next_a != std::string::npos) ? next_a : cur.size();
                         }
                     }
-                    if (!found_any && s.size() >= 30) batch.push_back({"UNANCHORED", "", s});
+                    if (!found_any && !saw_anchor && s.size() >= 30) batch.push_back({"UNANCHORED", "", s});
                 } else if (s.size() >= 20) {
                     batch.push_back({cell_label, "", s});
                 }

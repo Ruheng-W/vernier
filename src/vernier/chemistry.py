@@ -72,21 +72,28 @@ def _read_fq_sample(path: str | Path, max_reads: int = 15000) -> list[str]:
 
 def _pos_entropy_and_cov(seqs: Sequence[str], max_len: int) -> tuple[np.ndarray, np.ndarray]:
     counts = np.zeros((max_len, 4), dtype=np.float64)
+    seq_tot = np.zeros(max_len, dtype=np.float64)
     if seqs and all(len(s) >= max_len for s in seqs):
         mat = np.frombuffer("".join(s[:max_len] for s in seqs).encode("ascii"), dtype=np.uint8).reshape(len(seqs), max_len)
         for bi, code in enumerate((65, 67, 71, 84)):
             counts[:, bi] = np.sum(mat == code, axis=0)
+        seq_tot[:] = float(len(seqs))
+        # Ambiguous IUPAC bases ('N') carry maximum-entropy uniform prior (0.25 over A/C/G/T)
+        n_ambig = np.maximum(0.0, seq_tot - counts.sum(axis=1))
+        counts += 0.25 * n_ambig[:, None]
     else:
         bmap = {"A": 0, "C": 1, "G": 2, "T": 3}
         for s in seqs:
             L = min(len(s), max_len)
             for i in range(L):
+                seq_tot[i] += 1.0
                 v = bmap.get(s[i], -1)
                 if v >= 0:
                     counts[i, v] += 1.0
-    tot = counts.sum(axis=1)
-    cov = tot / max(1.0, float(len(seqs)))
-    p = np.divide(counts, np.maximum(tot[:, None], 1.0))
+                else:
+                    counts[i, :] += 0.25
+    cov = seq_tot / max(1.0, float(len(seqs)))
+    p = np.divide(counts, np.maximum(seq_tot[:, None], 1.0))
     with np.errstate(divide="ignore", invalid="ignore"):
         H = -np.sum(np.where(p > 0, p * np.log2(p), 0.0), axis=1)
     return H, cov
@@ -164,7 +171,9 @@ def _cross_locus_agreement(
         buckets: dict[str, list[tuple[int, str]]] = defaultdict(list)
         for idx, (s, c) in enumerate(zip(cb_seqs, cdna_seqs)):
             if len(s) >= L:
-                buckets[s[start : start + anchor_win]].append((idx, c))
+                wkey = s[start : start + anchor_win]
+                if "N" not in wkey:
+                    buckets[wkey].append((idx, c))
         pairs = []
         for items in buckets.values():
             if len(items) < 2:
@@ -192,14 +201,20 @@ def _cross_locus_agreement(
         # Map original indices into valid-length matrix cleanly
         if len(arr) == len(cb_seqs) * L:
             mat = arr.reshape(len(cb_seqs), L)
-            agree = (mat[idx1] == mat[idx2]).mean(axis=0, dtype=np.float64)
+            a1, a2 = mat[idx1], mat[idx2]
+            valid = ((a1 == 65) | (a1 == 67) | (a1 == 71) | (a1 == 84)) & ((a2 == 65) | (a2 == 67) | (a2 == 71) | (a2 == 84))
+            agree = np.where(valid, (a1 == a2).astype(np.float64), 0.25).mean(axis=0, dtype=np.float64)
         else:
             agree = np.zeros(L, dtype=np.float64)
             for i1, i2 in pairs:
                 s1, s2 = cb_seqs[i1], cb_seqs[i2]
                 for p in range(L):
-                    if s1[p] == s2[p]:
-                        agree[p] += 1.0
+                    c1, c2 = s1[p], s2[p]
+                    if c1 in "ACGT" and c2 in "ACGT":
+                        if c1 == c2:
+                            agree[p] += 1.0
+                    else:
+                        agree[p] += 0.25
             agree /= len(pairs)
         outside = [p for p in var_pos if not (start <= p < start + anchor_win)]
         excess = sum(max(0.0, agree[p] - 0.35) for p in outside)
@@ -218,7 +233,9 @@ def _cross_locus_agreement(
         buckets2: dict[str, list[tuple[int, str]]] = defaultdict(list)
         for idx, (s, c) in enumerate(zip(cb_seqs, cdna_seqs)):
             if len(s) >= L:
-                buckets2["".join(s[p] for p in w2_pos)].append((idx, c))
+                wkey2 = "".join(s[p] for p in w2_pos)
+                if "N" not in wkey2:
+                    buckets2[wkey2].append((idx, c))
         pairs2 = []
         for items in buckets2.values():
             if len(items) < 2:
@@ -244,14 +261,20 @@ def _cross_locus_agreement(
             arr2 = np.frombuffer("".join(s[:L] for s in cb_seqs if len(s) >= L).encode("ascii"), dtype=np.uint8)
             if len(arr2) == len(cb_seqs) * L:
                 mat2 = arr2.reshape(len(cb_seqs), L)
-                agree2 = (mat2[idx1b] == mat2[idx2b]).mean(axis=0, dtype=np.float64)
+                a1b, a2b = mat2[idx1b], mat2[idx2b]
+                valid2 = ((a1b == 65) | (a1b == 67) | (a1b == 71) | (a1b == 84)) & ((a2b == 65) | (a2b == 67) | (a2b == 71) | (a2b == 84))
+                agree2 = np.where(valid2, (a1b == a2b).astype(np.float64), 0.25).mean(axis=0, dtype=np.float64)
             else:
                 agree2 = np.zeros(L, dtype=np.float64)
                 for i1, i2 in pairs2:
                     s1, s2 = cb_seqs[i1], cb_seqs[i2]
                     for p in range(L):
-                        if s1[p] == s2[p]:
-                            agree2[p] += 1.0
+                        c1, c2 = s1[p], s2[p]
+                        if c1 in "ACGT" and c2 in "ACGT":
+                            if c1 == c2:
+                                agree2[p] += 1.0
+                        else:
+                            agree2[p] += 0.25
                 agree2 /= len(pairs2)
             for p in range(best_start, best_start + anchor_win):
                 best_agree[p] = agree2[p]
@@ -312,10 +335,12 @@ def infer_chemistry(
         # Pick the conserved motif with the highest yield of poly-T-bracketed technical segments (12..55 bp before poly-T)!
         def _extract_for_anchor(cand_anc: str, sample_reads):
             segs, cdnas = [], []
+            n_anc_hits = 0
             for s_orig in sample_reads:
                 for s in (s_orig, s_orig.translate(rc_tbl)[::-1]):
                     pos = 0
                     found_in_ori = False
+                    anc_in_ori = False
                     while True:
                         idx = s.find(cand_anc, pos)
                         if idx < 0 and len(cand_anc) >= 10:
@@ -324,8 +349,10 @@ def infer_chemistry(
                                 idx -= 1
                         if idx < 0:
                             break
+                        anc_in_ori = True
                         start = idx + len(cand_anc)
                         if start + 80 <= len(s):
+                            n_anc_hits += 1
                             sub = s[start : start + 70]
                             pt = sub.find("TTTTTT")
                             if pt < 0:
@@ -338,29 +365,35 @@ def infer_chemistry(
                                 cdnas.append(s[start + pt + 12 : start + pt + 76])
                                 found_in_ori = True
                         pos = idx + len(cand_anc) + 120
-                    if found_in_ori:
+                    if found_in_ori or anc_in_ori:
                         break
-            return segs, cdnas
+            return segs, cdnas, n_anc_hits
 
         best_anc = non_poly[0][0]
         best_mult = max(1, round(non_poly[0][4])) if non_poly[0][4] >= 1.8 else 1
         best_yield = -1
-        for m in non_poly[:12]:
-            s_try, _ = _extract_for_anchor(m[0], st[:300])
+        for m in non_poly:
+            s_try, _, _ = _extract_for_anchor(m[0], st[:300])
             if len(s_try) > best_yield:
                 best_yield = len(s_try)
                 best_anc = m[0]
                 best_mult = max(1, round(m[4])) if m[4] >= 1.8 else 1
         anchor = best_anc
         concat_mult = best_mult
-        raw_segs, cdna_segs = _extract_for_anchor(anchor, st)
+        raw_segs, cdna_segs, n_anc_hits = _extract_for_anchor(anchor, st)
 
-        if len(raw_segs) < 40:
+        # Genuine barcoded long-read cassettes (10x ONT / Kinnex) pair the adapter with a poly-T spacer
+        # in a large fraction of anchor-bearing reads AND show tightly concentrated cassette lengths (low IQR),
+        # whereas unbarcoded Smart-seq2 TSO reads only hit random poly-T runs scattered across AT-rich cDNA.
+        seg_lens = [len(x) for x in raw_segs]
+        polyt_frac = len(raw_segs) / max(1, n_anc_hits)
+        seg_iqr = float(np.percentile(seg_lens, 75) - np.percentile(seg_lens, 25)) if len(seg_lens) >= 40 else 999.0
+        if len(raw_segs) < 40 or polyt_frac < 0.35 or seg_iqr > 6.0:
             return ChemistrySpec(
-                mode="long_read_no_cb", cdna_stream=0, anchor_seq=anchor,
-                concatemer=concat_mult, pilot_reads=len(st), map_rates=map_rates,
+                mode="long_read_no_cb", cdna_stream=0, anchor_seq="",
+                concatemer=1, pilot_reads=len(st), map_rates=map_rates,
             )
-        L_raw = int(np.median([len(x) for x in raw_segs]))
+        L_raw = int(np.median(seg_lens))
         clean = [(x, c) for x, c in zip(raw_segs, cdna_segs) if len(x) == L_raw]
         if len(clean) < 60:
             clean = [(x[:L_raw], c) for x, c in zip(raw_segs, cdna_segs) if len(x) >= L_raw]
@@ -369,7 +402,7 @@ def infer_chemistry(
         H, _ = _pos_entropy_and_cov(c_seqs, L_raw)
         var_idx = [i for i in range(L_raw) if H[i] >= 1.35]
         if not var_idx:
-            return ChemistrySpec(mode="long_read_no_cb", cdna_stream=0, anchor_seq=anchor, concatemer=concat_mult)
+            return ChemistrySpec(mode="long_read_no_cb", cdna_stream=0, anchor_seq="", concatemer=1, pilot_reads=len(st), map_rates=map_rates)
         v0, v1 = var_idx[0], var_idx[-1] + 1
         trimmed = [x[v0:v1] for x in c_seqs]
         Lt = v1 - v0
@@ -526,15 +559,15 @@ def infer_chemistry(
             j = i
             while j < L and rem_var[j]:
                 j += 1
-            if j - i >= 6:
+            if j - i >= 4:
                 umi_spans.append((i, j))
             i = j
         else:
             i += 1
     if umi_spans and cb_spans:
-        # Prefer a UMI-sized variable span (6..16 bp) immediately adjacent to a CB span (prevents picking trailing cDNA on untrimmed 150bp R1!)
+        # Prefer a UMI-sized variable span (4..24 bp) immediately adjacent to a CB span (prevents picking trailing cDNA on untrimmed 150bp R1!)
         cb_min, cb_max = cb_spans[0][0], cb_spans[-1][1]
-        adj_umis = [sp for sp in umi_spans if (sp[0] == cb_max or sp[1] == cb_min) and (6 <= (sp[1] - sp[0]) <= 18)]
+        adj_umis = [sp for sp in umi_spans if (sp[0] == cb_max or sp[1] == cb_min) and (4 <= (sp[1] - sp[0]) <= 24)]
         if adj_umis:
             umi_span = max(adj_umis, key=lambda sp: sp[1] - sp[0])
         else:

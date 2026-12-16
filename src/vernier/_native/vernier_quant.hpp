@@ -10,7 +10,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 namespace vernier {
 
@@ -309,6 +311,7 @@ static inline QuantResult run_native_quantification(
     bool apply_renyi2,
     int nt
 ) {
+    (void)nt;
     double t0 = omp_get_wtime();
     QuantResult qr;
     qr.X_tot.n_cols = qr.X_spl.n_cols = qr.X_uns.n_cols = qr.X_amb.n_cols = n_genes;
