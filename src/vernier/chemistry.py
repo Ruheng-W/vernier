@@ -70,6 +70,43 @@ def _read_fq_sample(path: str | Path, max_reads: int = 15000) -> list[str]:
     return seqs
 
 
+def _is_clean_read(s: str) -> bool:
+    return bool(s) and (s.count("N") * 5 <= len(s))
+
+
+def _read_fq_paired_sample(p0: str | Path, p1: str | Path, max_reads: int = 15000) -> tuple[list[str], list[str], bool]:
+    """Read up to max_reads clean paired pilot sequences, skipping Illumina edge-tile >20% N bursts."""
+    clean0: list[str] = []
+    clean1: list[str] = []
+    raw0: list[str] = []
+    raw1: list[str] = []
+    scan_limit = max(200000, max_reads * 5)
+    scanned = 0
+    with _open_fq(p0) as f0, _open_fq(p1) as f1:
+        while len(clean0) < max_reads and scanned < scan_limit:
+            h0 = f0.readline()
+            h1 = f1.readline()
+            if not h0 or not h1:
+                break
+            s0 = f0.readline().strip().upper()
+            s1 = f1.readline().strip().upper()
+            f0.readline(); f0.readline()
+            f1.readline(); f1.readline()
+            if not s0 or not s1:
+                continue
+            scanned += 1
+            if len(raw0) < max_reads:
+                raw0.append(s0)
+                raw1.append(s1)
+            if _is_clean_read(s0) and _is_clean_read(s1):
+                clean0.append(s0)
+                clean1.append(s1)
+    if len(clean0) >= min(500, len(raw0)):
+        skipped_head = len(clean0) < scanned
+        return clean0, clean1, skipped_head
+    return raw0, raw1, False
+
+
 def _pos_entropy_and_cov(seqs: Sequence[str], max_len: int) -> tuple[np.ndarray, np.ndarray]:
     counts = np.zeros((max_len, 4), dtype=np.float64)
     seq_tot = np.zeros(max_len, dtype=np.float64)
@@ -97,6 +134,89 @@ def _pos_entropy_and_cov(seqs: Sequence[str], max_len: int) -> tuple[np.ndarray,
     with np.errstate(divide="ignore", invalid="ignore"):
         H = -np.sum(np.where(p > 0, p * np.log2(p), 0.0), axis=1)
     return H, cov
+
+
+def _trim_umi_span_pcr_dup(
+    st_cb: Sequence[str],
+    st_cdna: Sequence[str],
+    cb_spans: Sequence[tuple[int, int]],
+    u0: int,
+    u1: int,
+) -> tuple[int, int]:
+    """Trim a candidate UMI span [u0, u1) from first principles using same-molecule PCR-duplicate
+    agreement A_dup(t) (conditioned on same CB + same cDNA locus + same 4-bp UMI anchor adjacent to CB).
+
+    A true UMI base is reproducible across PCR duplicates of the same molecule (A_dup ~ 0.95-1.00)
+    yet independent across different molecules of the same cell (A_cell ~ 0.25). On untrimmed
+    101-151 bp R1 reads sequenced on 2-color SBS platforms (e.g. NovaSeq), poly-T homopolymer
+    de-phasing keeps positional entropy H(t) near 1.9 bits past the UMI end while collapsing
+    PCR-duplicate reproducibility A_dup(t) to ~0.35-0.55 at the exact base where the UMI ends.
+    """
+    span_len = u1 - u0
+    if span_len <= 6 or not cb_spans:
+        return u0, u1
+    cb_min, cb_max = cb_spans[0][0], cb_spans[-1][1]
+    grow_right = (u0 >= cb_max) or (abs(u0 - cb_max) <= abs(u1 - cb_min))
+
+    bkt: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for x, y in zip(st_cb, st_cdna):
+        if len(x) < u1 or len(y) < 30:
+            continue
+        cb_s = "".join(x[a:b] for a, b in cb_spans)
+        if "N" in cb_s:
+            continue
+        loc_s = y[8:28]
+        if "N" in loc_s:
+            continue
+        u_seed = x[u0 : u0 + 4] if grow_right else x[u1 - 4 : u1]
+        if "N" in u_seed:
+            continue
+        bkt[(cb_s, loc_s, u_seed)].append(x)
+
+    same = np.zeros(span_len, dtype=np.float64)
+    tot = np.zeros(span_len, dtype=np.float64)
+    n_pairs = 0
+    for xs in bkt.values():
+        if len(xs) < 2:
+            continue
+        m = min(len(xs), 10)
+        for i in range(m):
+            for j in range(i + 1, m):
+                a, b = xs[i], xs[j]
+                n_pairs += 1
+                for k in range(span_len):
+                    ca, cb_c = a[u0 + k], b[u0 + k]
+                    if ca in "ACGT" and cb_c in "ACGT":
+                        tot[k] += 1.0
+                        if ca == cb_c:
+                            same[k] += 1.0
+                if n_pairs >= 4000:
+                    break
+            if n_pairs >= 4000:
+                break
+        if n_pairs >= 4000:
+            break
+
+    if n_pairs < 20:
+        return u0, u1
+    a_dup = np.where(tot > 0, same / np.maximum(1.0, tot), 0.25)
+    if grow_right:
+        hi = float(np.median(a_dup[4 : min(span_len, 8)]))
+        if hi < 0.70:
+            return u0, u1
+        thr = max(0.55, 0.5 * (0.25 + hi))
+        k_end = 4
+        while k_end < span_len and a_dup[k_end] >= thr:
+            k_end += 1
+        return u0, u0 + k_end
+    hi = float(np.median(a_dup[max(0, span_len - 8) : span_len - 4]))
+    if hi < 0.70:
+        return u0, u1
+    thr = max(0.55, 0.5 * (0.25 + hi))
+    k_start = span_len - 4
+    while k_start > 0 and a_dup[k_start - 1] >= thr:
+        k_start -= 1
+    return u0 + k_start, u1
 
 
 def _detect_conserved_motifs(seqs: Sequence[str], k: int = 10, min_frac: float = 0.20):
@@ -312,12 +432,26 @@ def infer_chemistry(
     if not (1 <= len(paths) <= 2):
         raise ValueError(f"Expected 1 or 2 FASTQ streams, got {len(paths)}")
 
-    streams = [_read_fq_sample(p, max_pilot_reads) for p in paths]
+    skipped_n_head = False
+    if len(paths) == 2:
+        s0_p, s1_p, skipped_n_head = _read_fq_paired_sample(paths[0], paths[1], max_pilot_reads)
+        streams = [s0_p, s1_p]
+    else:
+        streams = [_read_fq_sample(paths[0], max_pilot_reads)]
     med_lens = [int(np.median([len(s) for s in st])) if st else 0 for st in streams]
 
     # Measure genomic mappability via NativeIndex if supplied, else length+sequence diversity heuristic
     if native_index is not None:
-        map_rates = [native_index.probe_mappability(p, 400) for p in paths]
+        if skipped_n_head and len(streams) == 2:
+            import tempfile
+            map_rates = []
+            with tempfile.TemporaryDirectory() as _td:
+                for si, st in enumerate(streams):
+                    tp = Path(_td) / f"probe_{si}.fq"
+                    tp.write_text("".join(f"@p{k}\n{seq}\n+\n{'I'*len(seq)}\n" for k, seq in enumerate(st[:400])))
+                    map_rates.append(native_index.probe_mappability(tp, 400))
+        else:
+            map_rates = [native_index.probe_mappability(p, 400) for p in paths]
         stream_scores = list(map_rates)
     else:
         map_rates = []
@@ -496,140 +630,165 @@ def infer_chemistry(
         cb_stream = 0 if stream_scores[0] < stream_scores[1] else 1
         cdna_stream = 1 - cb_stream
 
-    # Adaptive pilot growth for high-barcode-diversity libraries (200k-1M barcodes):
-    # If 16k reads yield < 120 cross-locus collision pairs, double pilot up to 160k reads!
-    st_cb = streams[cb_stream]
-    st_cdna = streams[cdna_stream]
-    L_check = min(med_lens[cb_stream], 90)
-    H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
-    _, np_init = _cross_locus_agreement(st_cb, st_cdna, L_check, H_chk, anchor_win=8, return_stats=True)
-    if np_init < 120 and len(st_cb) >= max_pilot_reads:
-        for grow_n in (64000, 160000):
-            s_cb_g = _read_fq_sample(paths[cb_stream], grow_n)
-            s_cd_g = _read_fq_sample(paths[cdna_stream], grow_n)
-            streams[cb_stream], streams[cdna_stream] = s_cb_g, s_cd_g
-            H_chk, _ = _pos_entropy_and_cov(s_cb_g, L_check)
-            _, np_g = _cross_locus_agreement(s_cb_g, s_cd_g, L_check, H_chk, anchor_win=8, return_stats=True)
-            if np_g >= 120 or len(s_cb_g) < grow_n:
-                break
-    st_cb = streams[cb_stream]
-    st_cdna = streams[cdna_stream]
-    L = min(med_lens[cb_stream], 90)
+    def _infer_paired_for_orientation(cb_idx: int, max_len: int = 90) -> ChemistrySpec | None:
+        cdna_idx = 1 - cb_idx
+        st_cb = streams[cb_idx]
+        st_cdna = streams[cdna_idx]
+        L_check = min(med_lens[cb_idx], max_len)
+        if L_check < 6 or not st_cb:
+            return None
+        H_chk, _ = _pos_entropy_and_cov(st_cb, L_check)
+        _, np_init = _cross_locus_agreement(st_cb, st_cdna, L_check, H_chk, anchor_win=8, return_stats=True)
+        if np_init < 120 and len(st_cb) >= max_pilot_reads:
+            for grow_n in (64000, 160000):
+                s0_g, s1_g, _ = _read_fq_paired_sample(paths[0], paths[1], grow_n)
+                s_cb_g, s_cd_g = (s0_g, s1_g) if cb_idx == 0 else (s1_g, s0_g)
+                st_cb, st_cdna = s_cb_g, s_cd_g
+                H_chk, _ = _pos_entropy_and_cov(s_cb_g, L_check)
+                _, np_g = _cross_locus_agreement(s_cb_g, s_cd_g, L_check, H_chk, anchor_win=8, return_stats=True)
+                if np_g >= 120 or len(s_cb_g) < grow_n:
+                    break
+        L = L_check
 
-    # Check staggered conserved linker (inDrop phasing stagger: std(pos) in 0.5..5.0!)
-    motifs = _detect_conserved_motifs(st_cb, k=10, min_frac=0.50)
-    staggered = [m for m in motifs if 0.5 <= m[3] <= 5.0 and len(set(m[0])) >= 3]
-    if staggered:
-        anc = staggered[0][0]
-        left_rev, right_fwd, cdna_al = [], [], []
-        for s, c in zip(st_cb, st_cdna):
-            idx = s.find(anc)
-            if idx >= 8 and idx + len(anc) + 12 <= len(s):
-                left_rev.append(s[:idx][::-1])
-                right_fwd.append(s[idx + len(anc) :])
-                cdna_al.append(c)
-        if len(left_rev) < 20 or len(right_fwd) < 20:
-            staggered = []
-    if staggered:
-        Ll = min(30, int(np.max([len(x) for x in left_rev])))
-        Lr = min(35, int(np.median([len(x) for x in right_fwd])))
-        Hl, cov_l = _pos_entropy_and_cov(left_rev, Ll)
-        Hr, cov_r = _pos_entropy_and_cov(right_fwd, Lr)
-        l_end = 0
-        while l_end < Ll and Hl[l_end] < 1.2:
-            l_end += 1
-        r_end = 0
-        while r_end < Lr and Hr[r_end] < 1.2:
-            r_end += 1
-        # Coverage >= 0.92 trims variable-length 1-4 bp phasing pad automatically!
-        l_var_len = 0
-        while l_end + l_var_len < Ll and Hl[l_end + l_var_len] >= 1.2 and cov_l[l_end + l_var_len] >= 0.92:
-            l_var_len += 1
-        var_seqs, var_cdnas = [], []
-        for lr_s, rf_s, c in zip(left_rev, right_fwd, cdna_al):
-            if len(lr_s) >= l_end + l_var_len and len(rf_s) >= r_end + 8:
-                var_seqs.append(lr_s[l_end : l_end + l_var_len][::-1] + rf_s[r_end:])
-                var_cdnas.append(c)
-        Lv = int(np.median([len(x) for x in var_seqs]))
-        clean = [(x[:Lv], c) for x, c in zip(var_seqs, var_cdnas) if len(x) >= Lv]
-        c_seqs = [x for x, _ in clean]
-        c_cdnas = [c for _, c in clean]
-        Hv, _ = _pos_entropy_and_cov(c_seqs, Lv)
-        agree = _cross_locus_agreement(c_seqs, c_cdnas, Lv, Hv, anchor_win=8)
-        is_cb = (Hv >= 1.2) & (agree > 0.50)
-        cb_len = int(np.sum(is_cb))
-        umi_len = int(np.sum((Hv >= 1.2) & (~is_cb)))
-        r_cb_len = max(0, cb_len - l_var_len)
-        a_spec = f"{anc}:{l_end}:{l_var_len}:{r_end}:{r_cb_len}:{umi_len}"
+        # Check staggered conserved linker (inDrop phasing stagger: std(pos) in 0.5..5.0!)
+        motifs = _detect_conserved_motifs(st_cb, k=10, min_frac=0.50)
+        staggered = [m for m in motifs if 0.5 <= m[3] <= 5.0 and len(set(m[0])) >= 3]
+        if staggered:
+            anc = staggered[0][0]
+            left_rev, right_fwd, cdna_al = [], [], []
+            for s, c in zip(st_cb, st_cdna):
+                idx = s.find(anc)
+                if idx >= 8 and idx + len(anc) + 12 <= len(s):
+                    left_rev.append(s[:idx][::-1])
+                    right_fwd.append(s[idx + len(anc) :])
+                    cdna_al.append(c)
+            if len(left_rev) < 20 or len(right_fwd) < 20:
+                staggered = []
+        if staggered:
+            Ll = min(30, int(np.max([len(x) for x in left_rev])))
+            Lr = min(35, int(np.median([len(x) for x in right_fwd])))
+            Hl, cov_l = _pos_entropy_and_cov(left_rev, Ll)
+            Hr, cov_r = _pos_entropy_and_cov(right_fwd, Lr)
+            l_end = 0
+            while l_end < Ll and Hl[l_end] < 1.2:
+                l_end += 1
+            r_end = 0
+            while r_end < Lr and Hr[r_end] < 1.2:
+                r_end += 1
+            l_var_len = 0
+            while l_end + l_var_len < Ll and Hl[l_end + l_var_len] >= 1.2 and cov_l[l_end + l_var_len] >= 0.92:
+                l_var_len += 1
+            var_seqs, var_cdnas = [], []
+            for lr_s, rf_s, c in zip(left_rev, right_fwd, cdna_al):
+                if len(lr_s) >= l_end + l_var_len and len(rf_s) >= r_end + 8:
+                    var_seqs.append(lr_s[l_end : l_end + l_var_len][::-1] + rf_s[r_end:])
+                    var_cdnas.append(c)
+            Lv = int(np.median([len(x) for x in var_seqs]))
+            clean = [(x[:Lv], c) for x, c in zip(var_seqs, var_cdnas) if len(x) >= Lv]
+            c_seqs = [x for x, _ in clean]
+            c_cdnas = [c for _, c in clean]
+            Hv, _ = _pos_entropy_and_cov(c_seqs, Lv)
+            agree = _cross_locus_agreement(c_seqs, c_cdnas, Lv, Hv, anchor_win=8)
+            is_cb = (Hv >= 1.2) & (agree > 0.50)
+            cb_len_s = int(np.sum(is_cb))
+            umi_len_s = int(np.sum((Hv >= 1.2) & (~is_cb)))
+            if cb_len_s > 0:
+                r_cb_len = max(0, cb_len_s - l_var_len)
+                a_spec = f"{anc}:{l_end}:{l_var_len}:{r_end}:{r_cb_len}:{umi_len_s}"
+                return ChemistrySpec(
+                    mode="anchor_relative_stagger", cb_stream=cb_idx, cdna_stream=cdna_idx,
+                    cb_len=cb_len_s, umi_len=umi_len_s, anchor_seq=anc, anchor_spec=a_spec, anchor_relative=True,
+                    pilot_reads=len(st_cb), map_rates=map_rates,
+                )
+
+        # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, Parse/SPLiT-seq)
+        H, _ = _pos_entropy_and_cov(st_cb, L)
+        is_var = H >= 1.2
+        agree = _cross_locus_agreement(st_cb, st_cdna, L, H, anchor_win=8)
+        cb_top = float(np.percentile(agree[is_var], 90)) if np.any(is_var) else 0.25
+        ag_thr = max(0.42, 0.5 * (0.25 + cb_top)) if cb_top > 0.50 else 0.50
+        is_cb = is_var & (agree > ag_thr)
+
+        cb_spans: list[tuple[int, int]] = []
+        i = 0
+        while i < L:
+            if is_cb[i]:
+                j = i
+                while j < L and is_cb[j]:
+                    j += 1
+                if j - i >= 6:
+                    cb_spans.append((i, j))
+                i = j
+            else:
+                i += 1
+        cb_len_c = sum(b - a for a, b in cb_spans)
+        if cb_len_c <= 0:
+            return None
+
+        rem_var = is_var & (~is_cb)
+        umi_spans: list[tuple[int, int]] = []
+        i = 0
+        while i < L:
+            if rem_var[i]:
+                j = i
+                while j < L and rem_var[j]:
+                    j += 1
+                if j - i >= 4:
+                    umi_spans.append((i, j))
+                i = j
+            else:
+                i += 1
+        if umi_spans and cb_spans:
+            cb_min, cb_max = cb_spans[0][0], cb_spans[-1][1]
+            trimmed_umis: list[tuple[int, int]] = []
+            for sp in umi_spans:
+                if sp[0] == cb_max or sp[1] == cb_min:
+                    sp = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, sp[0], sp[1])
+                trimmed_umis.append(sp)
+            adj_umis = [sp for sp in trimmed_umis if (sp[0] == cb_max or sp[1] == cb_min) and (4 <= (sp[1] - sp[0]) <= 24)]
+            if adj_umis:
+                umi_span = max(adj_umis, key=lambda sp: sp[1] - sp[0])
+            else:
+                umi_span = max(trimmed_umis, key=lambda sp: sp[1] - sp[0])
+        else:
+            umi_span = max(umi_spans, key=lambda sp: sp[1] - sp[0]) if umi_spans else None
+        umi_len_c = (umi_span[1] - umi_span[0]) if umi_span else 0
         return ChemistrySpec(
-            mode="anchor_relative_stagger", cb_stream=cb_stream, cdna_stream=cdna_stream,
-            cb_len=cb_len, umi_len=umi_len, anchor_seq=anc, anchor_spec=a_spec, anchor_relative=True,
-            pilot_reads=len(st_cb), map_rates=map_rates,
+            mode="combinatorial" if len(cb_spans) > 1 else "standard_droplet",
+            cb_stream=cb_idx,
+            cdna_stream=cdna_idx,
+            cb_spans=cb_spans,
+            umi_span=umi_span,
+            cb_len=cb_len_c,
+            umi_len=umi_len_c,
+            pilot_reads=len(st_cb),
+            map_rates=map_rates,
         )
 
-    # Standard or multi-linker combinatorial (10x v2/v3/3.1/5', untrimmed 150bp R1, Drop-seq, Parse/SPLiT-seq)
-    H, _ = _pos_entropy_and_cov(st_cb, L)
-    # If R1 is untrimmed (>45 bp) and has a constant TSO/polyT run after a variable CB+UMI prefix (and NOT a combinatorial linker with CB after it!),
-    # evaluate agreement across full L first, then stop UMI scan at the first constant adapter/polyT after CB!
-    is_var = H >= 1.2
-    agree = _cross_locus_agreement(st_cb, st_cdna, L, H, anchor_win=8)
-    # Adaptive midpoint threshold between random 0.25 and top CB agreement (handles 200k-1M barcode dilution!)
-    cb_top = float(np.percentile(agree[is_var], 90)) if np.any(is_var) else 0.25
-    ag_thr = max(0.42, 0.5 * (0.25 + cb_top)) if cb_top > 0.50 else 0.50
-    is_cb = is_var & (agree > ag_thr)
+    spec = _infer_paired_for_orientation(cb_stream)
+    if spec is not None:
+        return spec
 
-    cb_spans: list[tuple[int, int]] = []
-    i = 0
-    while i < L:
-        if is_cb[i]:
-            j = i
-            while j < L and is_cb[j]:
-                j += 1
-            if j - i >= 6:
-                cb_spans.append((i, j))
-            i = j
-        else:
-            i += 1
+    # If the lower-mappability mate yielded cb_len == 0 (e.g. an N-corrupted Illumina edge tile at file head
+    # caused the true cDNA mate to map at 0%), check the other mate ONLY if it satisfies the same strict
+    # 5'-anchored structured-barcode + conserved-separator invariant used for untrimmed barcoded R1 reads.
+    alt_cb = 1 - cb_stream
+    L_alt = min(med_lens[alt_cb], 48)
+    if L_alt >= 16 and streams[alt_cb]:
+        spec_alt = _infer_paired_for_orientation(alt_cb, max_len=48)
+        if (
+            spec_alt is not None
+            and spec_alt.mode == "standard_droplet"
+            and len(spec_alt.cb_spans) == 1
+            and spec_alt.cb_spans[0][0] == 0
+            and 10 <= spec_alt.cb_len <= 26
+        ):
+            H_alt, _ = _pos_entropy_and_cov(streams[alt_cb], L_alt)
+            cb_end = min(L_alt - 1, spec_alt.cb_spans[0][1])
+            if bool(np.any(H_alt[cb_end:L_alt] < 1.1)):
+                return spec_alt
 
-    rem_var = is_var & (~is_cb)
-    umi_spans: list[tuple[int, int]] = []
-    i = 0
-    while i < L:
-        if rem_var[i]:
-            j = i
-            while j < L and rem_var[j]:
-                j += 1
-            if j - i >= 4:
-                umi_spans.append((i, j))
-            i = j
-        else:
-            i += 1
-    if umi_spans and cb_spans:
-        # Prefer a UMI-sized variable span (4..24 bp) immediately adjacent to a CB span (prevents picking trailing cDNA on untrimmed 150bp R1!)
-        cb_min, cb_max = cb_spans[0][0], cb_spans[-1][1]
-        adj_umis = [sp for sp in umi_spans if (sp[0] == cb_max or sp[1] == cb_min) and (4 <= (sp[1] - sp[0]) <= 24)]
-        if adj_umis:
-            umi_span = max(adj_umis, key=lambda sp: sp[1] - sp[0])
-        else:
-            umi_span = max(umi_spans, key=lambda sp: sp[1] - sp[0])
-    else:
-        umi_span = max(umi_spans, key=lambda sp: sp[1] - sp[0]) if umi_spans else None
-    cb_len = sum(b - a for a, b in cb_spans)
-    umi_len = (umi_span[1] - umi_span[0]) if umi_span else 0
-    if cb_len <= 0:
-        raise ValueError(
-            "VERNIER blind chemistry detection could not identify a cell barcode span in the technical read "
-            "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec."
-        )
-    return ChemistrySpec(
-        mode="combinatorial" if len(cb_spans) > 1 else "standard_droplet",
-        cb_stream=cb_stream,
-        cdna_stream=cdna_stream,
-        cb_spans=cb_spans,
-        umi_span=umi_span,
-        cb_len=cb_len,
-        umi_len=umi_len,
-        pilot_reads=len(st_cb),
-        map_rates=map_rates,
+    raise ValueError(
+        "VERNIER blind chemistry detection could not identify a cell barcode span in the technical read "
+        "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec."
     )
-

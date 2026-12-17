@@ -800,3 +800,102 @@ def test_v030_high_umi_parent_shuffle_determinism_short_anchor_and_indentless_se
     monkeypatch.setitem(sys.modules, "yaml", None)
     sp_ind = vernier.load_seqspec(ind_yaml)
     assert sp_ind.cb_spans == [(0, 16)] and sp_ind.umi_span == (16, 28)
+
+
+def test_v030_edge_tile_n_burst_and_untrimmed_151x151_symmetric_detection(tmp_path):
+    """Verify blind chemistry detection skips Illumina edge-tile >20% N bursts, resolves untrimmed 151x151 10x R1 when head R2 is N-corrupted, and rejects pure unbarcoded cDNA + dead R2."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(2026)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(30)]
+
+    # Case A: 2,000 reads where 100% of R2 has 45% 'N' (edge-tile slice) while untrimmed 151bp R1 has 16bp CB + 10bp UMI + poly-T + diverse trailing cDNA
+    r1_a, r2_a, r1_pure = [], [], []
+    for i in range(2000):
+        cb = cbs[i % 30]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 105)
+        off_bg = rng.randrange(0, len(c1) - 105)
+        tail = c1[off_bg : off_bg + 105] if i % 4 != 0 else tx[off : off + 105]
+        s1 = cb + umi + "T" * 20 + tail
+        s2 = "".join("N" if rng.random() < 0.45 else tx[off + (j % 105)] for j in range(151))
+        r1_a.append(f"@a{i}\n{s1}\n+\n{'I'*len(s1)}\n")
+        r2_a.append(f"@a{i}\n{s2}\n+\n{'$'*len(s2)}\n")
+        r1_pure.append(f"@p{i}\n{tx[off : off + 105] + tail[:46]}\n+\n{'I'*151}\n")
+    p1a, p2a = tmp_path / "edge_all_1.fq", tmp_path / "edge_all_2.fq"
+    p1a.write_text("".join(r1_a)); p2a.write_text("".join(r2_a))
+    sp_a = v.detect_chemistry([p1a, p2a])
+    assert sp_a.cb_stream == 0 and sp_a.cdna_stream == 1
+    assert sp_a.cb_spans == [(0, 16)] and sp_a.umi_span == (16, 26)
+
+    # Negative control: pure unbarcoded cDNA + dead R2 must raise ValueError (never invent a false barcode!)
+    p1_pure = tmp_path / "pure_cdna_1.fq"
+    p1_pure.write_text("".join(r1_pure))
+    with pytest.raises(ValueError, match="cb_len=0"):
+        v.detect_chemistry([p1_pure, p2a])
+
+    # Case B: 1,500 leading edge-tile N-burst pairs followed by 2,000 clean pairs -> skips dead tile cleanly!
+    r1_b, r2_b = list(r1_a[:1500]), list(r2_a[:1500])
+    for i in range(2000):
+        cb = cbs[i % 30]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 105)
+        s1 = cb + umi + "T" * 20 + tx[off : off + 105]
+        s2 = tx[off : off + 151] if off + 151 <= len(tx) else tx[:151]
+        r1_b.append(f"@b{i}\n{s1}\n+\n{'I'*len(s1)}\n")
+        r2_b.append(f"@b{i}\n{s2}\n+\n{'I'*len(s2)}\n")
+    p1b, p2b = tmp_path / "edge_head_1.fq", tmp_path / "edge_head_2.fq"
+    p1b.write_text("".join(r1_b)); p2b.write_text("".join(r2_b))
+    sp_b = v.detect_chemistry([p1b, p2b])
+    assert sp_b.cb_stream == 0 and sp_b.cdna_stream == 1
+    assert sp_b.cb_spans == [(0, 16)] and sp_b.umi_span == (16, 26)
+
+
+def test_v030_untrimmed_novaseq_dephased_polyt_umi_pcr_dup_trim(tmp_path):
+    """Verify same-molecule PCR-duplicate agreement trims untrimmed 150bp R1 de-phased poly-T read-through cleanly to the exact 12-bp UMI without truncating zero-duplication UMIs."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(2851)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(30)]
+
+    # Case A: 150x150 untrimmed R1 with 16-bp CB + 12-bp UMI + high-entropy de-phased NovaSeq poly-T noise (pos 28..150) and 3x PCR duplication
+    r1_l, r2_l = [], []
+    for i in range(800):
+        cb = cbs[i % 30]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(12))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 100)
+        r2 = tx[off : off + 100]
+        for dup in range(3):
+            # Independent de-phased high-entropy noise starting at pos 28 (H ~ 1.92, just like real NovaSeq SRR28516480!)
+            noise = "".join("ACGT"[rng.randrange(4)] if rng.random() > 0.15 else "T" for _ in range(122))
+            r1 = cb + umi + noise
+            r1_l.append(f"@d{i}_{dup}\n{r1}\n+\n{'I'*150}\n")
+            r2_l.append(f"@d{i}_{dup}\n{r2}\n+\n{'I'*100}\n")
+    p1, p2 = tmp_path / "novaseq_1.fq", tmp_path / "novaseq_2.fq"
+    p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
+    sp = v.detect_chemistry([p1, p2])
+    assert sp.cb_spans == [(0, 16)] and sp.umi_span == (16, 28) and sp.umi_len == 12, f"UMI overran de-phased poly-T: {sp.to_dict()}"
+    ad = v.map_and_quantify([p1, p2], chemistry=sp)
+    # 3x PCR duplicates must deduplicate cleanly (~800 UMIs, NOT ~2,400!)
+    assert ad.X.sum() < 1100, f"PCR duplicates were not deduplicated: {ad.X.sum()}"
+
+    # Case B: Zero-PCR-duplication library with clean 28-bp R1 (16 CB + 12 UMI) -> MUST NOT truncate 12-bp UMI!
+    r1_z, r2_z = [], []
+    for i in range(1200):
+        cb = cbs[i % 30]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(12))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 90)
+        r1_z.append(f"@z{i}\n{cb}{umi}\n+\n{'I'*28}\n")
+        r2_z.append(f"@z{i}\n{tx[off:off+90]}\n+\n{'I'*90}\n")
+    p1z, p2z = tmp_path / "nodup_1.fq", tmp_path / "nodup_2.fq"
+    p1z.write_text("".join(r1_z)); p2z.write_text("".join(r2_z))
+    sp_z = v.detect_chemistry([p1z, p2z])
+    assert sp_z.cb_spans == [(0, 16)] and sp_z.umi_span == (16, 28) and sp_z.umi_len == 12, f"Zero-dup UMI truncated: {sp_z.to_dict()}"
