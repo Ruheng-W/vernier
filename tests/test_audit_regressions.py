@@ -899,3 +899,207 @@ def test_v030_untrimmed_novaseq_dephased_polyt_umi_pcr_dup_trim(tmp_path):
     p1z.write_text("".join(r1_z)); p2z.write_text("".join(r2_z))
     sp_z = v.detect_chemistry([p1z, p2z])
     assert sp_z.cb_spans == [(0, 16)] and sp_z.umi_span == (16, 28) and sp_z.umi_len == 12, f"Zero-dup UMI truncated: {sp_z.to_dict()}"
+
+def test_v040_intronless_pseudogene_zero_spliced_layer_and_contig_tiebreak(tmp_path):
+    """Per-gene splice compatibility keeps intronless retro-pseudogenes at 0 spliced-layer UMIs,
+    preserves exact S+U+A==X conservation, and breaks exact-score ties by contig name."""
+    from vernier import ChemistrySpec
+
+    rng = random.Random(4040)
+    def rseq(n):
+        return "".join("ACGT"[rng.randrange(4)] for _ in range(n))
+
+    ex1 = rseq(150)
+    ex2 = rseq(150)
+    intron = "GT" + rseq(400) + "AG"
+    parent_chr = rseq(300) + ex1 + intron + ex2 + rseq(300)
+    pseudo_chr = rseq(300) + ex1 + ex2 + rseq(300)  # exact intronless processed copy
+
+    fa = tmp_path / "ref.fa"
+    fa.write_text(f">chrA_pseudo\n{pseudo_chr}\n>chrB_parent\n{parent_chr}\n")
+    gtf = tmp_path / "ref.gtf"
+    gtf.write_text(
+        f'chrA_pseudo\tsim\texon\t301\t600\t.\t+\t.\tgene_id "GP"; gene_name "GP"; transcript_id "TP";\n'
+        f'chrB_parent\tsim\texon\t301\t450\t.\t+\t.\tgene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+        f'chrB_parent\tsim\texon\t855\t1004\t.\t+\t.\tgene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+    )
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    junc_read = (ex1 + ex2)[105:195]  # spans exon1-exon2 junction (45 + 45 bp)
+    cb = "AAACCCAAGAAACACT"
+    r1_l, r2_l = [], []
+    for i in range(40):
+        umi = rseq(12)
+        r1_l.append(f"@j{i}\n{cb}{umi}\n+\n{'I'*28}\n")
+        r2_l.append(f"@j{i}\n{junc_read}\n+\n{'I'*90}\n")
+    p1, p2 = tmp_path / "j1.fq", tmp_path / "j2.fq"
+    p1.write_text("".join(r1_l))
+    p2.write_text("".join(r2_l))
+    chem = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 28), strand="1")
+    ad = v.map_and_quantify([p1, p2], chemistry=chem)
+    gp_spl = float(ad[0, "GP"].layers["spliced"].toarray().ravel()[0])
+    assert gp_spl == 0.0, f"Intronless pseudogene received {gp_spl} spliced-layer UMIs!"
+    diff = ad.layers["spliced"] + ad.layers["unspliced"] + ad.layers["ambiguous"] - ad.X
+    max_err = float(np.max(np.abs(diff.data))) if diff.nnz else 0.0
+    assert max_err < 1e-4, f"Layer conservation failed: {max_err}"
+
+    # Reversed FASTA contig order yields identical primary alignment contig name
+    fa_rev = tmp_path / "ref_rev.fa"
+    fa_rev.write_text(f">chrB_parent\n{parent_chr}\n>chrA_pseudo\n{pseudo_chr}\n")
+    v_rev = Vernier.from_reference(fa_rev, gtf, n_threads=4)
+    o1, o2 = tmp_path / "o1.tsv", tmp_path / "o2.tsv"
+    v.index.align_fastq(p2, o1, protocol_strand=1, n_threads=4)
+    v_rev.index.align_fastq(p2, o2, protocol_strand=1, n_threads=4)
+    c1_set = {l.split("\t")[2] for l in o1.read_text().splitlines()}
+    c2_set = {l.split("\t")[2] for l in o2.read_text().splitlines()}
+    assert c1_set == c2_set, f"Contig-order dependent tie-break: {c1_set} vs {c2_set}"
+
+
+def test_v040_cavity_directional_umi_saturation_and_oversaturation_flag(tmp_path):
+    """Top-down acyclic cavity inversion recovers true counts under directional edit-1 collapse
+    for both uniform and AT-skewed short UMIs and flags over-saturated entries."""
+    from vernier import ChemistrySpec
+
+    rng = random.Random(4041)
+    np_rng = np.random.default_rng(4041)
+    c1 = "".join("ACGT"[rng.randrange(4)] for _ in range(4000))
+    fa, gtf = tmp_path / "g.fa", tmp_path / "g.gtf"
+    fa.write_text(f">chr1\n{c1}\n")
+    gtf.write_text(
+        'chr1\tsim\texon\t201\t1000\t.\t+\t.\tgene_id "G0"; gene_name "G0"; transcript_id "T0";\n'
+        'chr1\tsim\texon\t2201\t3000\t.\t+\t.\tgene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+    )
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    cb_t = "AAACCCAAGAAACACT"
+    bg_cbs = []
+    while len(bg_cbs) < 250:
+        c = "".join("ACGT"[rng.randrange(4)] for _ in range(16))
+        if sum(a != b for a, b in zip(c, cb_t)) >= 4 and c not in bg_cbs:
+            bg_cbs.append(c)
+
+    # Drop-seq L=8 AT-skewed (N_true=4000 -> ~-40% under-counted by exact-collision formula)
+    weights = [0.35, 0.15, 0.15, 0.35]
+    r1_p, r2_p = tmp_path / "u1.fq", tmp_path / "u2.fq"
+    rid = 0
+    with open(r1_p, "w") as f1, open(r2_p, "w") as f2:
+        for _ in range(4000):
+            u = "".join(rng.choices("ACGT", weights=weights, k=8))
+            for _ in range(int(max(1, np_rng.poisson(4)))):
+                f1.write(f"@r{rid}\n{cb_t}{u}\n+\n{'I'*24}\n")
+                f2.write(f"@r{rid}\n{c1[300:390]}\n+\n{'I'*90}\n")
+                rid += 1
+        for bc in bg_cbs:
+            for _ in range(2):
+                u = "".join(rng.choices("ACGT", weights=weights, k=8))
+                for _ in range(int(max(1, np_rng.poisson(4)))):
+                    f1.write(f"@r{rid}\n{bc}{u}\n+\n{'I'*24}\n")
+                    f2.write(f"@r{rid}\n{c1[2300:2390]}\n+\n{'I'*90}\n")
+                    rid += 1
+    chem = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 24), strand="1")
+    ad = v.map_and_quantify([r1_p, r2_p], chemistry=chem)
+    est = float(ad[list(ad.obs_names).index(cb_t), "G0"].X.toarray().ravel()[0])
+    assert abs(est - 4000.0) / 4000.0 < 0.08, f"Skewed L=8 cavity estimate {est} far from 4000"
+    assert "n_oversaturated_entries" in ad.uns["vernier_mapping_stats"]
+
+
+def test_v040_mdl_null_gate_rejects_tandem_repeats_and_microhomology_boundary(tmp_path):
+    """Kraft-valid KT+periodic MDL null gate rejects exact/noisy telomere and microsatellite repeats
+    while an unspliced exon-intron boundary read with microhomology does not falsely flip to spliced."""
+    rng = random.Random(4042)
+    def rseq(n):
+        return "".join("ACGT"[rng.randrange(4)] for _ in range(n))
+
+    telo = "TTAGGG" * 30
+    msat = "AATG" * 40
+    dinuc = "AT" * 80
+    # Build a gene with canonical 4-bp CAG|G microhomology at the exon-intron boundary
+    ex1 = rseq(150) + "CAG"
+    intron = "GTAGGTA" + rseq(400) + "CAG"
+    ex2 = "GTAG" + rseq(150)
+    # Pad genome so KA threshold (~30 bits) separates tandem repeats from real unique sequence
+    chrom = rseq(500) + telo + rseq(500) + msat + rseq(500) + dinuc + rseq(500) + ex1 + intron + ex2 + rseq(50000)
+    fa, gtf = tmp_path / "r.fa", tmp_path / "r.gtf"
+    fa.write_text(f">chr1\n{chrom}\n")
+    e1_s = 500 + len(telo) + 500 + len(msat) + 500 + len(dinuc) + 500
+    e1_e = e1_s + len(ex1)
+    e2_s = e1_e + len(intron)
+    e2_e = e2_s + len(ex2)
+    gtf.write_text(
+        f'chr1\tsim\texon\t{e1_s+1}\t{e1_e}\t.\t+\t.\tgene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+        f'chr1\tsim\texon\t{e2_s+1}\t{e2_e}\t.\t+\t.\tgene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+    )
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    telo_100 = telo[:100]
+    msat_100 = msat[:100]
+    dinuc_100 = dinuc[:100]
+    unspl_bd = chrom[e1_e - 85 : e1_e + 15]
+    fq = tmp_path / "q.fq"
+    fq.write_text(
+        f"@telo\n{telo_100}\n+\n{'I'*100}\n"
+        f"@msat\n{msat_100}\n+\n{'I'*100}\n"
+        f"@dinuc\n{dinuc_100}\n+\n{'I'*100}\n"
+        f"@unspl\n{unspl_bd}\n+\n{'I'*100}\n"
+    )
+    out = tmp_path / "out.tsv"
+    v.index.align_fastq(fq, out, protocol_strand=1, n_threads=4)
+    rows = {l.split("\t")[0]: l.split("\t") for l in out.read_text().splitlines()}
+    assert rows["telo"][1] == "0", f"Telomere repeat falsely mapped: {rows['telo']}"
+    assert rows["msat"][1] == "0", f"Microsatellite repeat falsely mapped: {rows['msat']}"
+    assert rows["dinuc"][1] == "0", f"Dinucleotide repeat falsely mapped: {rows['dinuc']}"
+    assert rows["unspl"][1] == "1" and rows["unspl"][7] == "*", f"Unspliced boundary flipped to spliced: {rows['unspl']}"
+
+def test_v040_cavity_small_count_vanishing_correction_12bp(tmp_path):
+    """Geometric cavity grid starts below u = 1 so ordinary 12-bp UMI counts are not inflated
+    by coarse-knot interpolation (correction vanishes smoothly as u -> 0)."""
+    from vernier import ChemistrySpec
+
+    rng = random.Random(4043)
+    np_rng = np.random.default_rng(4043)
+    def rs(n):
+        return "".join("ACGT"[rng.randrange(4)] for _ in range(n))
+
+    c1 = rs(6000)
+    fa, gtf = tmp_path / "g.fa", tmp_path / "g.gtf"
+    fa.write_text(f">chr1\n{c1}\n")
+    gtf.write_text(
+        'chr1\tsim\texon\t201\t1000\t.\t+\t.\tgene_id "G0"; gene_name "G0"; transcript_id "T0";\n'
+        'chr1\tsim\texon\t2201\t3000\t.\t+\t.\tgene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+        'chr1\tsim\texon\t4201\t5000\t.\t+\t.\tgene_id "G2"; gene_name "G2"; transcript_id "T2";\n'
+    )
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    cbs = []
+    while len(cbs) < 40:
+        c = rs(16)
+        if all(sum(a != b for a, b in zip(c, d)) >= 4 for d in cbs):
+            cbs.append(c)
+    truth = {}
+    rid = 0
+    r1_p, r2_p = tmp_path / "r1.fq", tmp_path / "r2.fq"
+    with open(r1_p, "w") as f1, open(r2_p, "w") as f2:
+        for ci, cb in enumerate(cbs):
+            for gi, (g, off) in enumerate([("G0", 300), ("G1", 2300), ("G2", 4300)]):
+                n = [1, 2, 7][gi] if ci % 2 == 0 else [3, 20, 150][gi]
+                truth[(cb, g)] = n
+                seen = set()
+                while len(seen) < n:
+                    u = rs(12)
+                    if all(sum(a != b for a, b in zip(u, s)) >= 2 for s in seen):
+                        seen.add(u)
+                for u in seen:
+                    for _ in range(int(max(1, np_rng.poisson(4)))):
+                        f1.write(f"@r{rid}\n{cb}{u}\n+\n{'I'*28}\n")
+                        f2.write(f"@r{rid}\n{c1[off:off+90]}\n+\n{'I'*90}\n")
+                        rid += 1
+    chem = ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 28), strand="1")
+    ad = v.map_and_quantify([r1_p, r2_p], chemistry=chem)
+    X = ad.X.toarray()
+    oi = {b: i for i, b in enumerate(ad.obs_names)}
+    vi = {g: i for i, g in enumerate(ad.var_names)}
+    for (cb, g), n in truth.items():
+        val = float(X[oi[cb], vi[g]])
+        rel_err = abs(val - n) / n
+        if n <= 20:
+            assert rel_err < 1e-4, f"Sparse 12-bp UMI count inflated: true={n} got={val}"
+        else:
+            assert rel_err < 1e-3, f"Moderate 12-bp UMI count inflated: true={n} got={val}"
+
+

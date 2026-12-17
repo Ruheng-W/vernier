@@ -139,6 +139,137 @@ static inline uint64_t fnv1a_hash(const std::string& s) {
     return h;
 }
 
+// Kraft-valid universal sequential Bayesian mixture null Q_mix over aligned query bases:
+//   Q_mix = (1/5) * (Q_0 + Q_KT1 + Q_KT2 + Q_KT3 + Q_per)
+// where Q_0 is the genome 0-order background (bg_freq[4]), Q_KT1..3 are Krichevsky-Trofimov (alpha=0.5)
+// sequential Markov predictors, and Q_per is a uniform tandem-repeat prior over periods p=1..12
+// with an exact Beta(0.5, 0.5)-Binomial substitution error marginal (zero heap allocations).
+// Returns the additive log-odds adjustment min(0, L_mix - n_acgt * (-log2(q_match))) in bits.
+static inline double mdl_null_adjustment_bits(
+    const std::string& seq,
+    const AlignmentResult& r,
+    const double bg_freq[4],
+    size_t& n_acgt_out
+) {
+    n_acgt_out = 0;
+    const size_t L = seq.size();
+    if (L == 0) return 0.0;
+
+    // Extract aligned query interval [qs, qe) in original seq coordinates (excluding terminal soft-clips)
+    size_t lead_s = 0, trail_s = 0;
+    if (!r.cigar.empty()) {
+        if (r.cigar.front().second == 'S') lead_s = static_cast<size_t>(r.cigar.front().first);
+        if (r.cigar.size() > 1 && r.cigar.back().second == 'S') trail_s = static_cast<size_t>(r.cigar.back().first);
+    }
+    size_t qs = r.is_rc ? trail_s : lead_s;
+    size_t qe = (L > (r.is_rc ? lead_s : trail_s)) ? (L - (r.is_rc ? lead_s : trail_s)) : 0;
+    if (qe <= qs) { qs = 0; qe = L; }
+
+    // Precomputed log2 lookup for fast KT sequential coding (zero-overhead exact fallback for >= 4096)
+    static const std::array<double, 4096> log2_i = []() {
+        std::array<double, 4096> a{};
+        for (size_t i = 1; i < 4096; ++i) a[i] = std::log2(double(i));
+        return a;
+    }();
+    static const std::array<double, 4096> log2_h = []() {
+        std::array<double, 4096> a{};
+        for (size_t i = 0; i < 4096; ++i) a[i] = std::log2(double(i) + 0.5);
+        return a;
+    }();
+    auto fast_log2_ratio_kt = [&](uint32_t c, uint32_t t) -> double {
+        double num = (c < 4096) ? log2_h[c] : std::log2(double(c) + 0.5);
+        uint32_t td = t + 2;
+        double den = (td < 4096) ? log2_i[td] : std::log2(double(td));
+        return den - num;
+    };
+
+    double neg_log2_bg[4];
+    for (int b = 0; b < 4; ++b) neg_log2_bg[b] = -std::log2(std::max(1e-6, bg_freq[b]));
+    double q_match = std::clamp(bg_freq[0]*bg_freq[0] + bg_freq[1]*bg_freq[1] + bg_freq[2]*bg_freq[2] + bg_freq[3]*bg_freq[3], 0.20, 0.60);
+    double bits_per_match = -std::log2(q_match);
+
+    uint32_t c1[4][4]{}, t1[4]{};
+    uint32_t c2[16][4]{}, t2[16]{};
+    uint32_t c3[64][4]{}, t3[64]{};
+    uint32_t per_cnt[13][12][4]{};
+    uint32_t per_rem[13]{};
+    uint32_t ctx1 = 0, ctx2 = 0, ctx3 = 0;
+    size_t n = 0;
+    double L0 = 0.0, L1 = 0.0, L2 = 0.0, L3 = 0.0;
+
+    auto step_base = [&](uint8_t b) {
+        L0 += neg_log2_bg[b];
+        L1 += (n >= 1) ? fast_log2_ratio_kt(c1[ctx1][b], t1[ctx1]) : 2.0;
+        L2 += (n >= 2) ? fast_log2_ratio_kt(c2[ctx2][b], t2[ctx2]) : 2.0;
+        L3 += (n >= 3) ? fast_log2_ratio_kt(c3[ctx3][b], t3[ctx3]) : 2.0;
+        if (n >= 1) { c1[ctx1][b]++; t1[ctx1]++; }
+        if (n >= 2) { c2[ctx2][b]++; t2[ctx2]++; }
+        if (n >= 3) { c3[ctx3][b]++; t3[ctx3]++; }
+        ctx1 = b;
+        ctx2 = ((ctx2 << 2) | b) & 15U;
+        ctx3 = ((ctx3 << 2) | b) & 63U;
+        for (int p = 1; p <= 12; ++p) {
+            uint32_t r_idx = per_rem[p];
+            per_cnt[p][r_idx][b]++;
+            per_rem[p] = (r_idx + 1U == uint32_t(p)) ? 0U : (r_idx + 1U);
+        }
+        ++n;
+    };
+
+    if (!r.is_rc) {
+        for (size_t i = qs; i < qe; ++i) {
+            uint8_t b = base2bit(seq[i]);
+            if (b < 4) step_base(b);
+        }
+    } else {
+        for (size_t i = qe; i-- > qs; ) {
+            uint8_t b = base2bit(seq[i]);
+            if (b < 4) step_base(static_cast<uint8_t>(3U - b));
+        }
+    }
+    n_acgt_out = n;
+    if (n == 0) return 0.0;
+
+    // Exact Kraft-valid tandem-repeat mixture over p = 1..12 with Beta(0.5, 0.5)-Binomial error marginal
+    constexpr double INV_LN2 = 1.4426950408889634;
+    constexpr double LOG_PI = 1.1447298858494002;
+    constexpr double LOG2_3 = 1.5849625007211560;
+    constexpr double LOG2_12 = 3.5849625007211560;
+    constexpr double LOG2_5 = 2.3219280948873622;
+    const double lg_n1 = std::lgamma(double(n) + 1.0);
+    double lp_vals[12];
+    double lp_min = 1e300;
+    for (int p = 1; p <= 12; ++p) {
+        size_t msum = 0;
+        for (int r_idx = 0; r_idx < p; ++r_idx) {
+            uint32_t mx = per_cnt[p][r_idx][0];
+            if (per_cnt[p][r_idx][1] > mx) mx = per_cnt[p][r_idx][1];
+            if (per_cnt[p][r_idx][2] > mx) mx = per_cnt[p][r_idx][2];
+            if (per_cnt[p][r_idx][3] > mx) mx = per_cnt[p][r_idx][3];
+            msum += mx;
+        }
+        size_t err = n - msum;
+        double lp = 2.0 * double(p)
+            + (lg_n1 - std::lgamma(double(err) + 0.5) - std::lgamma(double(msum) + 0.5) + LOG_PI) * INV_LN2
+            + double(err) * LOG2_3;
+        lp_vals[p - 1] = lp;
+        if (lp < lp_min) lp_min = lp;
+    }
+    double p_sum = 0.0;
+    for (int i = 0; i < 12; ++i) p_sum += std::exp2(std::max(-100.0, lp_min - lp_vals[i]));
+    double Lper = LOG2_12 + lp_min - std::log2(std::max(1e-300, p_sum));
+
+    double comps[5] = {L0, L1, L2, L3, Lper};
+    double lmin = comps[0];
+    for (int i = 1; i < 5; ++i) if (comps[i] < lmin) lmin = comps[i];
+    double m_sum = 0.0;
+    for (int i = 0; i < 5; ++i) m_sum += std::exp2(std::max(-100.0, lmin - comps[i]));
+    double L_mix = LOG2_5 + lmin - std::log2(std::max(1e-300, m_sum));
+
+    double L0_match = double(n) * bits_per_match;
+    return std::min(0.0, L_mix - L0_match);
+}
+
 // Single-alpha (1e-3) exponential-tail null calibration (beta = 1/ln(2)) + direct-counting CIGAR error model
 struct PilotCalibration {
     ScoringModel sm;
@@ -273,8 +404,12 @@ static PilotCalibration run_pilot_calibration(
         std::string shuf = eulerian_dinuc_shuffle(pilot_sorted[ri], 1337ULL ^ sh);
         auto r = align_read_fast(shuf, idx, cal.sm, 0);
         if (r.mapped && r.score > 0.0) {
-            double lg = std::log2(std::max(1.0, double(pilot_sorted[ri].size()) / std::max(1.0, cal.pilot_ref_len)));
-            adj_scores[i] = std::max(0.0, r.score - cal.null_slope * lg);
+            size_t n_acgt = 0;
+            double s_mdl = r.score + mdl_null_adjustment_bits(shuf, r, idx.genome.bg_freq, n_acgt);
+            if (s_mdl > 0.0) {
+                double lg = std::log2(std::max(1.0, double(pilot_sorted[ri].size()) / std::max(1.0, cal.pilot_ref_len)));
+                adj_scores[i] = std::max(0.0, s_mdl - cal.null_slope * lg);
+            }
         }
     }
     constexpr double BETA = 1.4426950408889634; // 1 / ln(2)
@@ -295,10 +430,10 @@ static PilotCalibration run_pilot_calibration(
     return cal;
 }
 
-// Single unified statistical null gate (single alpha = 1e-3 -> ALPHA_BITS = 9.966 bits):
-// Scales raw alignment log-odds by the exact Shannon dinucleotide complexity fraction h2 / log2(16) = h2 / 4.0
-// (composition-adjusted information content: ~0.95-1.00 on real mRNA, ~0.40 on HTT CAG repeats, ~0.11 on poly-A tails)
-// and compares near-threshold or low-entropy alignments against their own Altschul-Erickson Eulerian shuffles.
+// Single unified Kraft-valid statistical null gate (single alpha = 1e-3 -> ALPHA_BITS = 9.966 bits):
+// Computes the additive MDL log-odds score S_MDL = S_raw + min(0, L_mix(q_aln) - L0_match(q_aln))
+// under Q_mix = (1/5)(Q_0 + Q_KT1 + Q_KT2 + Q_KT3 + Q_per), preserving exact unscaled mismatch/gap
+// penalties and unique flanking sequence scores while crushing homopolymers and tandem repeats.
 static inline void apply_null_gate(
     const std::string& seq,
     AlignmentResult& r,
@@ -308,27 +443,45 @@ static inline void apply_null_gate(
 ) {
     if (!r.mapped) return;
     double thr = cal.threshold_for_len(seq.size());
-    double h2 = dinuc_entropy(seq);
-    double comp_scale = std::clamp(h2 * 0.25, 0.0, 1.0); // h2 / log2(4^2)
-    double eff_score = r.score * comp_scale;
-    if (eff_score < thr) {
-        r.pep = 1.0 / (1.0 + std::exp(0.693147 * std::clamp(eff_score - thr, -60.0, 60.0)));
+    if (r.score < thr) {
+        r.pep = 1.0 / (1.0 + std::exp(0.693147 * std::clamp(r.score - thr, -60.0, 60.0)));
         r.mapped = false;
         r.gene_hits.clear();
+        r.gene_splice_mask.clear();
+        r.gene_weight_q8.clear();
         r.tx_hits.clear();
         r.junctions.clear();
         return;
     }
-    if (h2 < 2.8 || eff_score < thr + 2.0 * PilotCalibration::ALPHA_BITS) {
+    size_t n_acgt = 0;
+    double mdl_adj = mdl_null_adjustment_bits(seq, r, idx.genome.bg_freq, n_acgt);
+    double eff_score = r.score + mdl_adj;
+    if (eff_score < thr) {
+        r.pep = 1.0 / (1.0 + std::exp(0.693147 * std::clamp(eff_score - thr, -60.0, 60.0)));
+        r.mapped = false;
+        r.gene_hits.clear();
+        r.gene_splice_mask.clear();
+        r.gene_weight_q8.clear();
+        r.tx_hits.clear();
+        r.junctions.clear();
+        return;
+    }
+    if (mdl_adj < -0.25 * double(n_acgt) || eff_score < thr + 2.0 * PilotCalibration::ALPHA_BITS) {
         std::string shuf = eulerian_dinuc_shuffle(seq, 99991ULL + read_seed);
         auto rs = align_read_fast(shuf, idx, cal.sm, 0);
-        double dec_sc = rs.mapped ? rs.score : 0.0;
-        thr = std::max(thr, dec_sc * comp_scale + PilotCalibration::ALPHA_BITS);
+        double dec_sc = 0.0;
+        if (rs.mapped) {
+            size_t sn = 0;
+            dec_sc = std::max(0.0, rs.score + mdl_null_adjustment_bits(shuf, rs, idx.genome.bg_freq, sn));
+        }
+        thr = std::max(thr, dec_sc + PilotCalibration::ALPHA_BITS);
     }
     r.pep = 1.0 / (1.0 + std::exp(0.693147 * std::clamp(eff_score - thr, -60.0, 60.0)));
     if (eff_score < thr) {
         r.mapped = false;
         r.gene_hits.clear();
+        r.gene_splice_mask.clear();
+        r.gene_weight_q8.clear();
         r.tx_hits.clear();
         r.junctions.clear();
     }
@@ -763,11 +916,13 @@ const char* vernier_map_and_quantify_paired(
         struct ThreadBatch {
             std::vector<BatchHit> hits;
             std::vector<uint32_t> g_buf, t_buf;
+            std::vector<uint8_t> gm_buf, gw_buf;
         };
         std::vector<ThreadBatch> tls_b(nt);
-        for (auto& a : tls_b) { a.hits.reserve(16384); a.g_buf.reserve(24576); a.t_buf.reserve(65536); }
+        for (auto& a : tls_b) { a.hits.reserve(16384); a.g_buf.reserve(24576); a.gm_buf.reserve(24576); a.gw_buf.reserve(24576); a.t_buf.reserve(65536); }
         std::vector<std::string> tls_sam(nt);
         std::vector<uint32_t> tmp_g, tmp_t;
+        std::vector<uint8_t> tmp_gm, tmp_gw;
 
         constexpr size_t BATCH = 262144;
         struct PairRec { std::string id, cb, umi, cdna; };
@@ -781,7 +936,7 @@ const char* vernier_map_and_quantify_paired(
             #pragma omp parallel num_threads(nt) reduction(+:bm,bg,bs,bu,ba)
             {
                 int tid = omp_get_thread_num();
-                auto& ar = tls_b[tid]; ar.hits.clear(); ar.g_buf.clear(); ar.t_buf.clear();
+                auto& ar = tls_b[tid]; ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
                 auto& lsam = tls_sam[tid];
                 #pragma omp for schedule(dynamic, 128)
                 for (size_t i = 0; i < batch.size(); ++i) {
@@ -806,6 +961,10 @@ const char* vernier_map_and_quantify_paired(
                         else ba++;
                         uint32_t go = static_cast<uint32_t>(ar.g_buf.size()), gl = static_cast<uint32_t>(r.gene_hits.size());
                         ar.g_buf.insert(ar.g_buf.end(), r.gene_hits.begin(), r.gene_hits.end());
+                        if (r.gene_splice_mask.size() == gl) ar.gm_buf.insert(ar.gm_buf.end(), r.gene_splice_mask.begin(), r.gene_splice_mask.end());
+                        else ar.gm_buf.insert(ar.gm_buf.end(), gl, static_cast<uint8_t>(1u << std::min<uint8_t>(2, r.splice_status)));
+                        if (r.gene_weight_q8.size() == gl) ar.gw_buf.insert(ar.gw_buf.end(), r.gene_weight_q8.begin(), r.gene_weight_q8.end());
+                        else ar.gw_buf.insert(ar.gw_buf.end(), gl, uint8_t(255));
                         uint32_t to = 0, tl = 0;
                         if (compute_isoforms) {
                             to = static_cast<uint32_t>(ar.t_buf.size()); tl = static_cast<uint32_t>(r.tx_hits.size());
@@ -820,12 +979,14 @@ const char* vernier_map_and_quantify_paired(
                 auto& ar = tls_b[t_i];
                 for (const auto& bh : ar.hits) {
                     tmp_g.assign(ar.g_buf.begin() + bh.g_off, ar.g_buf.begin() + bh.g_off + bh.g_len);
+                    tmp_gm.assign(ar.gm_buf.begin() + bh.g_off, ar.gm_buf.begin() + bh.g_off + bh.g_len);
+                    tmp_gw.assign(ar.gw_buf.begin() + bh.g_off, ar.gw_buf.begin() + bh.g_off + bh.g_len);
                     if (compute_isoforms && bh.t_len > 0)
                         tmp_t.assign(ar.t_buf.begin() + bh.t_off, ar.t_buf.begin() + bh.t_off + bh.t_len);
                     else tmp_t.clear();
-                    mol_acc.add(batch[bh.rec_idx].cb, batch[bh.rec_idx].umi, tmp_g, tmp_t, bh.status, bh.pep);
+                    mol_acc.add(batch[bh.rec_idx].cb, batch[bh.rec_idx].umi, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
                 }
-                ar.hits.clear(); ar.g_buf.clear(); ar.t_buf.clear();
+                ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
                 if (write_sam && !tls_sam[t_i].empty()) { sam_out << tls_sam[t_i]; tls_sam[t_i].clear(); }
             }
             batch.clear();
@@ -934,7 +1095,7 @@ const char* vernier_map_and_quantify_paired(
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
            << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << (vh->last_qr.quant_sec + intern_sec)
            << ",\"reads_per_sec\":" << (total_reads / std::max(1e-6, map_sec))
-           << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false") << "}";
+           << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false") << "}";
         vh->last_json = os.str();
         return vh->last_json.c_str();
     } catch (const std::exception& e) { return set_err(vh, e.what()); }
@@ -1082,7 +1243,7 @@ const char* vernier_map_and_quantify_long(
                     mapped_segs++;
                     if (!r.gene_hits.empty()) {
                         gene_assigned++;
-                        mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep));
+                        mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
                     }
                 }
             }
@@ -1127,6 +1288,7 @@ const char* vernier_map_and_quantify_long(
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
            << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << vh->last_qr.quant_sec
            << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff
+           << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries
            << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false") << "}";
         vh->last_json = os.str();
         return vh->last_json.c_str();

@@ -118,8 +118,32 @@ struct MolAccumulator {
     size_t min_umi_len = SIZE_MAX;
     size_t max_umi_len = 0;
 
+    struct GeneEqKey {
+        std::vector<uint32_t> genes;
+        std::vector<uint8_t> masks;
+        std::vector<uint8_t> weights;
+        bool operator==(const GeneEqKey& o) const {
+            return genes == o.genes && masks == o.masks && weights == o.weights;
+        }
+    };
+    struct GeneEqKeyHash {
+        size_t operator()(const GeneEqKey& k) const noexcept {
+            uint64_t h = 0xcbf29ce484222325ULL;
+            for (uint32_t x : k.genes) { h ^= x; h *= 0x100000001b3ULL; }
+            h ^= 0x9e3779b97f4a7c15ULL;
+            for (uint8_t x : k.masks) { h ^= x; h *= 0x100000001b3ULL; }
+            for (uint8_t x : k.weights) { h ^= x; h *= 0x100000001b3ULL; }
+            return static_cast<size_t>(h);
+        }
+    };
+    struct GeneEqMeta {
+        std::vector<uint8_t> masks;   // empty when single-gene (use rec.status)
+        std::vector<uint8_t> weights; // empty when single-gene or all-255
+    };
     std::vector<std::vector<uint32_t>> gene_eq_pool;
-    std::unordered_map<std::vector<uint32_t>, uint32_t, VecU32Hash> gene_eq_map;
+    std::vector<GeneEqMeta> gene_eq_meta;
+    // gene_eq_meta stores per-gene splice masks & alignment likelihood weights (parallel to gene_eq_pool)
+    std::unordered_map<GeneEqKey, uint32_t, GeneEqKeyHash> gene_eq_map;
     std::vector<uint32_t> single_gene_eq_id;
 
     std::vector<std::vector<uint32_t>> tx_eq_pool;
@@ -174,16 +198,37 @@ struct MolAccumulator {
         return it->second;
     }
 
-    uint32_t intern_gene_eq(const std::vector<uint32_t>& v) {
+    uint32_t intern_gene_eq(
+        const std::vector<uint32_t>& v,
+        uint8_t status,
+        const std::vector<uint8_t>* masks = nullptr,
+        const std::vector<uint8_t>* weights = nullptr
+    ) {
         if (v.size() == 1) {
             uint32_t g = v[0];
             if (g >= single_gene_eq_id.size()) single_gene_eq_id.resize(g + 1024, UINT32_MAX);
             uint32_t& id = single_gene_eq_id[g];
-            if (id == UINT32_MAX) { id = static_cast<uint32_t>(gene_eq_pool.size()); gene_eq_pool.push_back(v); }
+            if (id == UINT32_MAX) {
+                id = static_cast<uint32_t>(gene_eq_pool.size());
+                gene_eq_pool.push_back(v);
+                gene_eq_meta.push_back({});
+            }
             return id;
         }
-        auto [it, ins] = gene_eq_map.emplace(v, static_cast<uint32_t>(gene_eq_pool.size()));
-        if (ins) gene_eq_pool.push_back(v);
+        GeneEqKey key;
+        key.genes = v;
+        if (masks && masks->size() == v.size()) key.masks = *masks;
+        else key.masks.assign(v.size(), static_cast<uint8_t>(1u << std::min<uint8_t>(2, status)));
+        bool all_255 = true;
+        if (weights && weights->size() == v.size()) {
+            for (uint8_t w : *weights) if (w != 255) { all_255 = false; break; }
+            if (!all_255) key.weights = *weights;
+        }
+        auto [it, ins] = gene_eq_map.emplace(std::move(key), static_cast<uint32_t>(gene_eq_pool.size()));
+        if (ins) {
+            gene_eq_pool.push_back(it->first.genes);
+            gene_eq_meta.push_back({it->first.masks, it->first.weights});
+        }
         return it->second;
     }
 
@@ -246,11 +291,13 @@ struct MolAccumulator {
 
     void add(const std::string& cb, const std::string& umi,
              const std::vector<uint32_t>& genes, const std::vector<uint32_t>& txs,
-             uint8_t status, float pep) {
+             uint8_t status, float pep,
+             const std::vector<uint8_t>* gene_masks = nullptr,
+             const std::vector<uint8_t>* gene_weights = nullptr) {
         if (genes.empty()) return;
         uint64_t cb_pk = encode_cb(cb);
         uint64_t umi_pk = encode_umi(umi);
-        uint32_t gid = intern_gene_eq(genes);
+        uint32_t gid = intern_gene_eq(genes, status, gene_masks, gene_weights);
         uint32_t tid = intern_tx_eq(txs);
         cb_counts[cb_pk]++;
         if (!umi.empty()) {
@@ -327,15 +374,17 @@ struct QuantResult {
     double umi_m_eff = 0.0;
     int64_t n_cells_called = 0;
     int64_t n_bc_merged = 0;
+    int64_t n_oversaturated_entries = 0;
     bool used_disk_spill = false;
 };
 
 struct EqItem {
     std::vector<uint32_t> genes;
     double count;
+    std::vector<float> weights; // optional per-gene likelihood weights (empty => all 1.0)
 };
 
-// Monotone SQUAREM Pure Per-Cell EM Solver (unchanged math)
+// Monotone SQUAREM Pure Per-Cell EM Solver with optional alignment likelihood weights
 static inline void solve_cell_em_squarem(
     const std::vector<EqItem>& items_in,
     std::vector<std::pair<uint32_t, double>>& out_counts,
@@ -372,23 +421,32 @@ static inline void solve_cell_em_squarem(
     g2i.reserve(G * 2);
     for (size_t i = 0; i < G; ++i) g2i[genes_set[i]] = static_cast<uint32_t>(i);
 
-    struct LocalEq { std::vector<uint32_t> idxs; double c; };
+    struct LocalEq { std::vector<uint32_t> idxs; std::vector<double> w; double c; };
     std::vector<LocalEq> items;
     items.reserve(items_in.size());
     double tot = 0.0;
     for (const auto& it : items_in) {
         std::vector<uint32_t> idxs; idxs.reserve(it.genes.size());
         for (uint32_t g : it.genes) idxs.push_back(g2i[g]);
-        items.push_back({std::move(idxs), it.count});
+        std::vector<double> wv;
+        if (!it.weights.empty() && it.weights.size() == it.genes.size()) {
+            wv.resize(it.weights.size());
+            for (size_t j = 0; j < it.weights.size(); ++j) wv[j] = double(it.weights[j]);
+        }
+        items.push_back({std::move(idxs), std::move(wv), it.count});
         tot += it.count;
     }
     if (tot <= 0.0) return;
 
+    std::vector<double> theta(G, 1.0 / double(G));
+    const double inv_denom = 1.0 / tot;
+
     auto loglik = [&](const std::vector<double>& th) -> double {
         double ll = 0.0;
-        for (const auto& [idxs, c] : items) {
+        for (const auto& [idxs, wv, c] : items) {
             double s = 0.0;
-            for (uint32_t k : idxs) s += th[k];
+            if (wv.empty()) { for (uint32_t k : idxs) s += th[k]; }
+            else { for (size_t j = 0; j < idxs.size(); ++j) s += wv[j] * th[idxs[j]]; }
             ll += c * std::log(std::max(1e-300, s));
         }
         return ll;
@@ -396,20 +454,32 @@ static inline void solve_cell_em_squarem(
 
     auto em_step = [&](const std::vector<double>& th, std::vector<double>& dst) {
         dst.assign(G, 0.0);
-        for (const auto& [idxs, c] : items) {
+        for (const auto& [idxs, wv, c] : items) {
             if (idxs.size() == 1) { dst[idxs[0]] += c; continue; }
             double s = 0.0;
-            for (uint32_t k : idxs) s += th[k];
-            if (s > 1e-300) {
-                double inv = c / s;
-                for (uint32_t k : idxs) dst[k] += th[k] * inv;
+            if (wv.empty()) {
+                for (uint32_t k : idxs) s += th[k];
+                if (s > 1e-300) {
+                    double inv = c / s;
+                    for (uint32_t k : idxs) dst[k] += th[k] * inv;
+                } else {
+                    double w = c / double(idxs.size());
+                    for (uint32_t k : idxs) dst[k] += w;
+                }
             } else {
-                double w = c / double(idxs.size());
-                for (uint32_t k : idxs) dst[k] += w;
+                for (size_t j = 0; j < idxs.size(); ++j) s += wv[j] * th[idxs[j]];
+                if (s > 1e-300) {
+                    double inv = c / s;
+                    for (size_t j = 0; j < idxs.size(); ++j) dst[idxs[j]] += (wv[j] * th[idxs[j]]) * inv;
+                } else {
+                    double ws = 0.0;
+                    for (double x : wv) ws += x;
+                    double inv = (ws > 1e-300) ? (c / ws) : (c / double(idxs.size()));
+                    for (size_t j = 0; j < idxs.size(); ++j) dst[idxs[j]] += (ws > 1e-300 ? wv[j] : 1.0) * inv;
+                }
             }
         }
-        double inv_tot = 1.0 / tot;
-        for (size_t i = 0; i < G; ++i) dst[i] *= inv_tot;
+        for (size_t i = 0; i < G; ++i) dst[i] *= inv_denom;
     };
 
     auto max_diff_mol = [&](const std::vector<double>& a, const std::vector<double>& b) -> double {
@@ -418,7 +488,7 @@ static inline void solve_cell_em_squarem(
         return m;
     };
 
-    std::vector<double> theta(G, 1.0 / double(G)), t1(G), t2(G), tq(G), tq_em(G);
+    std::vector<double> t1(G), t2(G), tq(G), tq_em(G);
     for (int it = 0; it < max_iter; ++it) {
         em_step(theta, t1);
         if (max_diff_mol(t1, theta) < tol) { theta = t1; break; }
@@ -483,6 +553,134 @@ static inline uint64_t del1_u64(uint64_t pk, size_t pos, size_t L) {
     uint64_t high = (pk & ((1ULL << 58) - 1ULL)) >> (2ULL * (pos + 1));
     return (uint64_t(L - 1) << 58) | low | (high << (2ULL * pos));
 }
+
+// Top-down acyclic cavity inversion for directional edit-1 star-collapse UMI saturation.
+// Since r(c) = max(2, 2c - 1) > c strictly for all c >= 1, the survival dependency graph on the
+// Hamming-1 graph is a strict DAG ordered by descending read count c:
+//   s(c) = (1 - S_surv(max(2, 2c - 1)) * (k_nb / (3L)))^(3L),   S_surv(r) = sum_{k >= r} P_lam(k) * s(k)
+// where P_lam is the compound-Poisson slot-count PMF computed via Panjer recursion from the empirical
+// single-molecule PCR count PMF P_C, and k_nb = sum_j (1 - p_{2,j}) / p_{2,j} is the exact anisotropic
+// Hamming-1 collision factor (equals 3L identically for uniform bases).
+struct CavityInverter {
+    bool valid = false;
+    double u_peak = 0.0;
+    double n_peak = 0.0;
+    std::vector<double> u_tab;
+    std::vector<double> n_tab;
+
+    void fit(double m_eff, double L_umi, double k_nb, const uint64_t* pcr_hist, size_t max_c_in) {
+        valid = false;
+        u_tab.clear(); n_tab.clear();
+        if (m_eff <= 100.0 || L_umi < 1.0) return;
+
+        uint64_t tot_h = 0;
+        size_t K_max = 0;
+        for (size_t c = 1; c <= max_c_in; ++c) {
+            tot_h += pcr_hist[c];
+            if (pcr_hist[c] > 0) K_max = c;
+        }
+        if (tot_h < 20 || K_max == 0) return;
+
+        std::vector<double> pc(K_max + 1, 0.0);
+        double inv_th = 1.0 / double(tot_h);
+        for (size_t c = 1; c <= K_max; ++c) pc[c] = double(pcr_hist[c]) * inv_th;
+
+        const size_t C_max = std::min<size_t>(512, std::max<size_t>(64, K_max * 8));
+        const double deg_geom = std::max(1.0, 3.0 * L_umi);
+        const double aniso_scale = k_nb / deg_geom;
+        std::vector<double> p_lam(C_max + 1, 0.0);
+        std::vector<double> s_surv(C_max + 2, 0.0);
+
+        auto eval_eu = [&](double lam) -> double {
+            if (lam <= 0.0) return 0.0;
+            // Panjer recursion for compound-Poisson PMF P_lam(c)
+            p_lam[0] = std::exp(-std::min(lam, 100.0));
+            double csum = p_lam[0];
+            for (size_t c = 1; c <= C_max; ++c) {
+                double acc = 0.0;
+                size_t jlim = std::min(c, K_max);
+                for (size_t j = 1; j <= jlim; ++j) {
+                    if (pc[j] > 0.0) acc += double(j) * pc[j] * p_lam[c - j];
+                }
+                double v = (lam / double(c)) * acc;
+                p_lam[c] = v;
+                csum += v;
+            }
+            // Place truncated high-count tail above C_max (survives with probability ~1)
+            s_surv[C_max + 1] = std::max(0.0, 1.0 - csum);
+            for (size_t c = C_max; c >= 1; --c) {
+                size_t r = std::max<size_t>(2, 2 * c - 1);
+                double tail = (r <= C_max) ? s_surv[r] : s_surv[C_max + 1];
+                double q_hit = std::clamp(tail * aniso_scale, 0.0, 1.0);
+                double surv = std::pow(1.0 - q_hit, deg_geom);
+                s_surv[c] = s_surv[c + 1] + p_lam[c] * surv;
+            }
+            return m_eff * s_surv[1];
+        };
+
+        // Golden-section search for the unimodal peak log(lam_peak) in [-10, 2.5]
+        double lo = -10.0, hi = 2.5;
+        constexpr double PHI = 0.6180339887498949;
+        double x1 = hi - PHI * (hi - lo);
+        double x2 = lo + PHI * (hi - lo);
+        double f1 = eval_eu(std::exp(x1));
+        double f2 = eval_eu(std::exp(x2));
+        for (int it = 0; it < 40; ++it) {
+            if (f1 < f2) {
+                lo = x1; x1 = x2; f1 = f2;
+                x2 = lo + PHI * (hi - lo);
+                f2 = eval_eu(std::exp(x2));
+            } else {
+                hi = x2; x2 = x1; f2 = f1;
+                x1 = hi - PHI * (hi - lo);
+                f1 = eval_eu(std::exp(x1));
+            }
+        }
+        double lam_peak = std::exp(0.5 * (lo + hi));
+        u_peak = eval_eu(lam_peak);
+        n_peak = lam_peak * m_eff;
+        if (u_peak <= 0.0) return;
+
+        constexpr size_t N_PTS = 256;
+        u_tab.reserve(N_PTS + 1);
+        n_tab.reserve(N_PTS + 1);
+        u_tab.push_back(0.0);
+        n_tab.push_back(0.0);
+        // Geometric grid starting at <= 0.5 / m_eff (below u = 1) so the correction vanishes
+        // smoothly as u -> 0 without linear-interpolation inflation on sparse 10–12 bp UMIs.
+        const double lam_min = std::min(lam_peak * 0.5, 0.5 / m_eff);
+        const double log_min = std::log(std::max(1e-18, lam_min));
+        const double log_max = std::log(std::max(lam_min * 1.0001, lam_peak));
+        for (size_t i = 0; i < N_PTS; ++i) {
+            double frac = double(i) / double(N_PTS - 1);
+            double lam = std::exp(log_min + frac * (log_max - log_min));
+            double eu = eval_eu(lam);
+            if (eu > u_tab.back()) {
+                u_tab.push_back(eu);
+                n_tab.push_back(lam * m_eff);
+            }
+        }
+        if (u_tab.back() < u_peak) {
+            u_tab.push_back(u_peak);
+            n_tab.push_back(n_peak);
+        }
+        valid = (u_tab.size() >= 2);
+    }
+
+    inline double invert(double u, bool& oversat) const {
+        oversat = false;
+        if (!valid || u <= 0.0) return u;
+        if (u >= u_tab.back()) { oversat = true; return n_tab.back(); }
+        auto it = std::upper_bound(u_tab.begin(), u_tab.end(), u);
+        size_t hi = static_cast<size_t>(it - u_tab.begin());
+        if (hi == 0) return u;
+        size_t lo = hi - 1;
+        double du = u_tab[hi] - u_tab[lo];
+        if (du <= 1e-18) return n_tab[lo];
+        double alpha = (u - u_tab[lo]) / du;
+        return n_tab[lo] + alpha * (n_tab[hi] - n_tab[lo]);
+    }
+};
 
 // Full Native C++20/OpenMP Bounded-RAM Quantification Engine:
 //   - Barcode-hash disk-sharded external spill for 500M-2B reads in bounded spill memory (bit-exact with in-memory!)
@@ -804,6 +1002,20 @@ static inline QuantResult run_native_quantification(
         }
     };
 
+    constexpr size_t CAV_MAX_C = 128;
+    const size_t umi_mode_len = has_umi
+        ? std::min<size_t>(20, std::max<size_t>(1, static_cast<size_t>(std::llround(double(acc.umi_len_sum) / double(acc.umi_n_obs)))))
+        : 0;
+    const double unsat_cut = std::max(2.0, 0.002 * m_eff);
+    struct ThreadUmiStats {
+        uint64_t pos_cnt[20][4]{};
+        uint64_t pos_tot[20]{};
+        uint64_t pcr_unsat[CAV_MAX_C + 1]{};
+        uint64_t pcr_all[CAV_MAX_C + 1]{};
+    };
+    const int n_th_slots = std::max(1, (nt > 0) ? nt : omp_get_max_threads());
+    std::vector<ThreadUmiStats> tls_ustats(static_cast<size_t>(n_th_slots));
+
     try {
         if (!acc.spilled) {
             for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) {
@@ -922,16 +1134,47 @@ static inline QuantResult run_native_quantification(
                 for (size_t ri : ridxs) pep_sum += b_recs[ri].pep;
                 co.mean_pep = static_cast<float>(pep_sum / std::max<size_t>(1, ridxs.size()));
 
-                std::unordered_map<std::vector<uint32_t>, double, VecU32Hash> eq_tot, eq_s, eq_u, eq_a, eq_tx;
+                struct MolEqKey {
+                    std::vector<uint32_t> genes;
+                    std::vector<uint8_t> layers;  // per-gene layer: 0=spliced, 1=unspliced, 2=ambiguous
+                    std::vector<uint8_t> weights; // quantized 1..255 relative weight (empty => all 1.0)
+                    bool operator==(const MolEqKey& o) const { return genes == o.genes && layers == o.layers && weights == o.weights; }
+                };
+                struct MolEqHash {
+                    size_t operator()(const MolEqKey& k) const noexcept {
+                        uint64_t h = 0xcbf29ce484222325ULL;
+                        for (uint32_t x : k.genes) { h ^= x; h *= 0x100000001b3ULL; }
+                        h ^= 0x9e3779b97f4a7c15ULL;
+                        for (uint8_t x : k.layers) { h ^= x; h *= 0x100000001b3ULL; }
+                        for (uint8_t x : k.weights) { h ^= x; h *= 0x100000001b3ULL; }
+                        return static_cast<size_t>(h);
+                    }
+                };
+                std::unordered_map<MolEqKey, double, MolEqHash> eq_tot;
+                std::unordered_map<std::vector<uint32_t>, double, VecU32Hash> eq_tx;
+
+                auto mask_to_layer = [](uint8_t mk) -> uint8_t {
+                    bool hs = (mk & 1u) != 0, hu = (mk & 2u) != 0;
+                    if (hs && !hu) return 0;
+                    if (hu && !hs) return 1;
+                    return 2;
+                };
 
                 if (!has_umi) {
                     for (size_t ri : ridxs) {
                         const auto& rec = b_recs[ri];
                         const auto& gv = acc.gene_eq_pool[rec.g_eq_id];
-                        eq_tot[gv] += 1.0;
-                        if (rec.status == 0) eq_s[gv] += 1.0;
-                        else if (rec.status == 1) eq_u[gv] += 1.0;
-                        else eq_a[gv] += 1.0;
+                        const auto& meta = acc.gene_eq_meta[rec.g_eq_id];
+                        MolEqKey mk;
+                        mk.genes = gv;
+                        if (gv.size() == 1 || meta.masks.empty()) {
+                            mk.layers.assign(gv.size(), static_cast<uint8_t>(std::min<uint32_t>(2, rec.status)));
+                        } else {
+                            mk.layers.resize(gv.size());
+                            for (size_t j = 0; j < gv.size(); ++j) mk.layers[j] = mask_to_layer(meta.masks[j]);
+                        }
+                        if (gv.size() > 1 && !meta.weights.empty()) mk.weights = meta.weights;
+                        eq_tot[std::move(mk)] += 1.0;
                         if (compute_isoforms && rec.t_eq_id != UINT32_MAX) eq_tx[acc.tx_eq_pool[rec.t_eq_id]] += 1.0;
                     }
                 } else {
@@ -1083,14 +1326,39 @@ static inline QuantResult run_native_quantification(
                         }
                     }
 
+                    std::unordered_map<uint32_t, uint32_t> single_g_mol_cnt;
+                    if (apply_renyi2 && m_eff > 100.0) {
+                        for (const auto& m : mols) {
+                            if (m.g_union.size() == 1) single_g_mol_cnt[m.g_union[0]]++;
+                        }
+                        auto& ts = tls_ustats[static_cast<size_t>(omp_get_thread_num())];
+                        for (const auto& m : mols) {
+                            if ((m.rep_umi >> 63) == 0) {
+                                size_t lu = static_cast<size_t>((m.rep_umi >> 58) & 31ULL);
+                                if (lu == umi_mode_len) {
+                                    for (size_t j = 0; j < lu && j < 20; ++j) {
+                                        uint64_t b = (m.rep_umi >> (2ULL * j)) & 3ULL;
+                                        ts.pos_cnt[j][b]++;
+                                        ts.pos_tot[j]++;
+                                    }
+                                }
+                            }
+                            size_t cb = std::min<size_t>(CAV_MAX_C, std::max<size_t>(1, m.orig_cnt));
+                            ts.pcr_all[cb]++;
+                            if (m.g_union.size() == 1) {
+                                auto it = single_g_mol_cnt.find(m.g_union[0]);
+                                if (it != single_g_mol_cnt.end() && double(it->second) < unsat_cut) {
+                                    ts.pcr_unsat[cb]++;
+                                }
+                            }
+                        }
+                    }
+
                     for (const auto& m : mols) {
-                        uint32_t sv[3] = {0, 0, 0};
                         std::vector<uint32_t> g_inter;
                         bool first_g = true;
                         for (size_t ri : m.rec_ids) {
-                            const auto& rec = b_recs[ri];
-                            if (rec.status < 3) sv[rec.status]++;
-                            const auto& gv = acc.gene_eq_pool[rec.g_eq_id];
+                            const auto& gv = acc.gene_eq_pool[b_recs[ri].g_eq_id];
                             if (first_g) { g_inter = gv; first_g = false; }
                             else if (!g_inter.empty()) {
                                 std::vector<uint32_t> tmp;
@@ -1099,10 +1367,71 @@ static inline QuantResult run_native_quantification(
                             }
                         }
                         std::vector<uint32_t> g_final = g_inter.empty() ? m.g_union : std::move(g_inter);
-                        eq_tot[g_final] += 1.0;
-                        if (sv[0] > 0 && sv[1] == 0) eq_s[g_final] += 1.0;
-                        else if (sv[1] > 0 && sv[0] == 0) eq_u[g_final] += 1.0;
-                        else eq_a[g_final] += 1.0;
+                        MolEqKey mk;
+                        if (g_final.size() == 1) {
+                            uint32_t g0 = g_final[0];
+                            uint8_t comb_mask = 0;
+                            for (size_t ri : m.rec_ids) {
+                                const auto& rec = b_recs[ri];
+                                const auto& gv = acc.gene_eq_pool[rec.g_eq_id];
+                                const auto& meta = acc.gene_eq_meta[rec.g_eq_id];
+                                if (gv.size() == 1 || meta.masks.empty()) {
+                                    comb_mask |= static_cast<uint8_t>(1u << std::min<uint32_t>(2, rec.status));
+                                } else {
+                                    auto it = std::lower_bound(gv.begin(), gv.end(), g0);
+                                    if (it != gv.end() && *it == g0) comb_mask |= meta.masks[size_t(it - gv.begin())];
+                                }
+                            }
+                            mk.genes = std::move(g_final);
+                            mk.layers = {comb_mask ? mask_to_layer(comb_mask) : uint8_t(2)};
+                        } else if (m.rec_ids.size() == 1) {
+                            const auto& rec = b_recs[m.rec_ids[0]];
+                            const auto& meta = acc.gene_eq_meta[rec.g_eq_id];
+                            mk.genes = std::move(g_final);
+                            if (meta.masks.size() == mk.genes.size()) {
+                                mk.layers.resize(mk.genes.size());
+                                for (size_t j = 0; j < mk.genes.size(); ++j) mk.layers[j] = mask_to_layer(meta.masks[j]);
+                            } else {
+                                mk.layers.assign(mk.genes.size(), static_cast<uint8_t>(std::min<uint32_t>(2, rec.status)));
+                            }
+                            if (meta.weights.size() == mk.genes.size()) mk.weights = meta.weights;
+                        } else {
+                            const size_t ng = g_final.size();
+                            std::vector<uint8_t> cmask(ng, 0);
+                            std::vector<double> logw(ng, 0.0);
+                            bool any_w = false;
+                            for (size_t ri : m.rec_ids) {
+                                const auto& rec = b_recs[ri];
+                                const auto& gv = acc.gene_eq_pool[rec.g_eq_id];
+                                const auto& meta = acc.gene_eq_meta[rec.g_eq_id];
+                                size_t ig = 0;
+                                for (size_t j = 0; j < ng; ++j) {
+                                    while (ig < gv.size() && gv[ig] < g_final[j]) ++ig;
+                                    if (ig < gv.size() && gv[ig] == g_final[j]) {
+                                        cmask[j] |= (meta.masks.size() == gv.size()) ? meta.masks[ig] : static_cast<uint8_t>(1u << std::min<uint32_t>(2, rec.status));
+                                        if (meta.weights.size() == gv.size() && meta.weights[ig] < 255) {
+                                            logw[j] += std::log2(double(meta.weights[ig]) / 255.0);
+                                            any_w = true;
+                                        }
+                                    }
+                                }
+                            }
+                            mk.genes = std::move(g_final);
+                            mk.layers.resize(ng);
+                            for (size_t j = 0; j < ng; ++j) mk.layers[j] = cmask[j] ? mask_to_layer(cmask[j]) : uint8_t(2);
+                            if (any_w) {
+                                double mlw = *std::max_element(logw.begin(), logw.end());
+                                mk.weights.resize(ng);
+                                bool all_255 = true;
+                                for (size_t j = 0; j < ng; ++j) {
+                                    int q = static_cast<int>(std::llround(255.0 * std::exp2(std::clamp(logw[j] - mlw, -30.0, 0.0))));
+                                    mk.weights[j] = static_cast<uint8_t>(std::clamp(q, 1, 255));
+                                    if (mk.weights[j] != 255) all_255 = false;
+                                }
+                                if (all_255) mk.weights.clear();
+                            }
+                        }
+                        eq_tot[std::move(mk)] += 1.0;
 
                         if (compute_isoforms) {
                             std::vector<uint32_t> t_inter, t_union;
@@ -1129,56 +1458,101 @@ static inline QuantResult run_native_quantification(
                     }
                 }
 
-                auto map_to_items = [](const std::unordered_map<std::vector<uint32_t>, double, VecU32Hash>& mp) {
-                    std::vector<EqItem> out; out.reserve(mp.size());
-                    for (const auto& [gv, c] : mp) out.push_back({gv, c});
-                    std::sort(out.begin(), out.end(), [](const EqItem& a, const EqItem& b) { return a.genes < b.genes; });
-                    return out;
-                };
+                std::vector<EqItem> g_items;
+                g_items.reserve(eq_tot.size());
+                for (const auto& [mk, c] : eq_tot) {
+                    std::vector<float> fw;
+                    if (!mk.weights.empty()) {
+                        fw.resize(mk.weights.size());
+                        for (size_t j = 0; j < mk.weights.size(); ++j) fw[j] = float(mk.weights[j]) / 255.0f;
+                    }
+                    g_items.push_back({mk.genes, c, std::move(fw)});
+                }
+                std::sort(g_items.begin(), g_items.end(), [](const EqItem& a, const EqItem& b) {
+                    if (a.genes != b.genes) return a.genes < b.genes;
+                    return a.weights < b.weights;
+                });
+                // Merge identical (genes, weights) differing only by splice layer before EM
+                std::vector<EqItem> g_em_items;
+                g_em_items.reserve(g_items.size());
+                for (auto& it : g_items) {
+                    if (!g_em_items.empty() && g_em_items.back().genes == it.genes && g_em_items.back().weights == it.weights) {
+                        g_em_items.back().count += it.count;
+                    } else {
+                        g_em_items.push_back(std::move(it));
+                    }
+                }
 
                 std::vector<std::pair<uint32_t, double>> g_tot, t_tot;
                 std::unordered_map<uint32_t, double> theta_g, theta_t;
-                solve_cell_em_squarem(map_to_items(eq_tot), g_tot, theta_g);
-                if (compute_isoforms && !eq_tx.empty()) solve_cell_em_squarem(map_to_items(eq_tx), t_tot, theta_t);
+                solve_cell_em_squarem(g_em_items, g_tot, theta_g, 1e-3, 200);
+                if (compute_isoforms && !eq_tx.empty()) {
+                    std::vector<EqItem> tx_items; tx_items.reserve(eq_tx.size());
+                    for (const auto& [gv, c] : eq_tx) tx_items.push_back({gv, c, {}});
+                    std::sort(tx_items.begin(), tx_items.end(), [](const EqItem& a, const EqItem& b) { return a.genes < b.genes; });
+                    solve_cell_em_squarem(tx_items, t_tot, theta_t);
+                }
 
-                auto project_layer = [&](const std::unordered_map<std::vector<uint32_t>, double, VecU32Hash>& sub) {
-                    std::unordered_map<uint32_t, double> acc_m;
-                    for (const auto& [eq, c] : sub) {
-                        if (eq.size() == 1) { acc_m[eq[0]] += c; continue; }
-                        double s = 0.0;
-                        for (uint32_t g : eq) { auto it = theta_g.find(g); if (it != theta_g.end()) s += it->second; }
-                        if (s > 1e-300) {
-                            double inv = c / s;
-                            for (uint32_t g : eq) {
-                                auto it = theta_g.find(g);
-                                if (it != theta_g.end() && it->second > 0.0) acc_m[g] += it->second * inv;
-                            }
-                        } else {
-                            double w = c / double(eq.size());
-                            for (uint32_t g : eq) acc_m[g] += w;
-                        }
+                // Single-pass per-gene splice-typed projection: exact algebraic S + U + A == X,
+                // sorted deterministically by key so floating-point summation is 100% order-invariant!
+                std::vector<const std::pair<const MolEqKey, double>*> eq_sorted;
+                eq_sorted.reserve(eq_tot.size());
+                for (const auto& kv : eq_tot) eq_sorted.push_back(&kv);
+                std::sort(eq_sorted.begin(), eq_sorted.end(), [](const auto* a, const auto* b) {
+                    if (a->first.genes != b->first.genes) return a->first.genes < b->first.genes;
+                    if (a->first.weights != b->first.weights) return a->first.weights < b->first.weights;
+                    return a->first.layers < b->first.layers;
+                });
+                std::unordered_map<uint32_t, double> g_spl, g_uns, g_amb, g_tot_map;
+                for (const auto* kvp : eq_sorted) {
+                    const auto& mk = kvp->first;
+                    const double c = kvp->second;
+                    if (mk.genes.size() == 1) {
+                        uint32_t g = mk.genes[0];
+                        g_tot_map[g] += c;
+                        uint8_t ly = mk.layers.empty() ? 2 : mk.layers[0];
+                        if (ly == 0) g_spl[g] += c; else if (ly == 1) g_uns[g] += c; else g_amb[g] += c;
+                        continue;
                     }
-                    return acc_m;
-                };
-                auto g_spl = project_layer(eq_s);
-                auto g_uns = project_layer(eq_u);
-                auto g_amb = project_layer(eq_a);
-                auto g_tot_map = project_layer(eq_tot);
-                g_tot.clear(); g_tot.reserve(g_tot_map.size());
-                for (const auto& [g, v] : g_tot_map) if (v > 1e-12) g_tot.push_back({g, v});
-
-                if (apply_renyi2 && has_umi && m_eff > 100.0) {
-                    for (auto& [g, u] : g_tot) {
-                        if (u > 0.01 * m_eff) {
-                            double u_c = -m_eff * std::log(std::max(1e-6, 1.0 - std::min(u, m_eff - 1.0) / m_eff));
-                            double sc = u_c / std::max(1e-12, u);
-                            u = u_c;
-                            if (g_spl.count(g)) g_spl[g] *= sc;
-                            if (g_uns.count(g)) g_uns[g] *= sc;
-                            if (g_amb.count(g)) g_amb[g] *= sc;
+                    double s = 0.0;
+                    const bool has_w = (mk.weights.size() == mk.genes.size());
+                    for (size_t j = 0; j < mk.genes.size(); ++j) {
+                        auto it = theta_g.find(mk.genes[j]);
+                        double th = (it != theta_g.end()) ? it->second : 0.0;
+                        double w = has_w ? (double(mk.weights[j]) / 255.0) : 1.0;
+                        s += w * th;
+                    }
+                    if (s > 1e-300) {
+                        double inv = c / s;
+                        for (size_t j = 0; j < mk.genes.size(); ++j) {
+                            auto it = theta_g.find(mk.genes[j]);
+                            double th = (it != theta_g.end()) ? it->second : 0.0;
+                            double w = has_w ? (double(mk.weights[j]) / 255.0) : 1.0;
+                            double v = w * th * inv;
+                            if (v > 0.0) {
+                                uint32_t g = mk.genes[j];
+                                g_tot_map[g] += v;
+                                uint8_t ly = mk.layers[j];
+                                if (ly == 0) g_spl[g] += v; else if (ly == 1) g_uns[g] += v; else g_amb[g] += v;
+                            }
+                        }
+                    } else {
+                        double ws = 0.0;
+                        if (has_w) for (uint8_t w : mk.weights) ws += double(w) / 255.0;
+                        for (size_t j = 0; j < mk.genes.size(); ++j) {
+                            double w = (has_w && ws > 1e-300) ? ((double(mk.weights[j]) / 255.0) / ws) : (1.0 / double(mk.genes.size()));
+                            double v = c * w;
+                            uint32_t g = mk.genes[j];
+                            g_tot_map[g] += v;
+                            uint8_t ly = mk.layers[j];
+                            if (ly == 0) g_spl[g] += v; else if (ly == 1) g_uns[g] += v; else g_amb[g] += v;
                         }
                     }
                 }
+                g_tot.clear(); g_tot.reserve(g_tot_map.size());
+                for (const auto& [g, v] : g_tot_map) if (v > 1e-12) g_tot.push_back({g, v});
+
+                // Saturation correction is applied smoothly post-shard via top-down acyclic cavity inversion.
 
                 std::sort(g_tot.begin(), g_tot.end());
                 double tot_u = 0.0, spl_u = 0.0, uns_u = 0.0;
@@ -1236,6 +1610,85 @@ static inline QuantResult run_native_quantification(
     const size_t n_cells = qr.obs_names.size();
     qr.X_tot.n_rows = qr.X_spl.n_rows = qr.X_uns.n_rows = qr.X_amb.n_rows = static_cast<uint32_t>(n_cells);
     if (compute_isoforms) qr.X_iso.n_rows = static_cast<uint32_t>(n_cells);
+
+    // 4b. Top-down acyclic cavity inversion for directional edit-1 UMI saturation
+    //     using per-position deduplicated M_eff and empirical single-molecule PCR PMF.
+    if (apply_renyi2 && has_umi && n_cells > 0) {
+        ThreadUmiStats gstat;
+        for (const auto& ts : tls_ustats) {
+            for (size_t j = 0; j < 20; ++j) {
+                gstat.pos_tot[j] += ts.pos_tot[j];
+                for (int b = 0; b < 4; ++b) gstat.pos_cnt[j][b] += ts.pos_cnt[j][b];
+            }
+            for (size_t c = 0; c <= CAV_MAX_C; ++c) {
+                gstat.pcr_unsat[c] += ts.pcr_unsat[c];
+                gstat.pcr_all[c] += ts.pcr_all[c];
+            }
+        }
+        double eff_m = m_eff;
+        double k_nb = 3.0 * double(std::max<size_t>(1, umi_mode_len));
+        if (umi_mode_len >= 1 && gstat.pos_tot[0] >= 20) {
+            double pm = 1.0, pknb = 0.0;
+            bool ok_pos = true;
+            for (size_t j = 0; j < umi_mode_len; ++j) {
+                if (gstat.pos_tot[j] < 20) { ok_pos = false; break; }
+                double inv_t = 1.0 / double(gstat.pos_tot[j]);
+                double p2 = 0.0;
+                for (int b = 0; b < 4; ++b) { double pb = double(gstat.pos_cnt[j][b]) * inv_t; p2 += pb * pb; }
+                if (p2 <= 0.0) { ok_pos = false; break; }
+                pm *= (1.0 / p2);
+                pknb += (1.0 - p2) / p2;
+            }
+            if (ok_pos && std::isfinite(pm) && pm > 1.0) { eff_m = pm; k_nb = pknb; }
+        }
+        qr.umi_m_eff = eff_m;
+
+        if (eff_m > 100.0) {
+            double max_u = 0.0;
+            for (float v : qr.X_tot.data) if (double(v) > max_u) max_u = double(v);
+            if (max_u * k_nb / eff_m > 1e-6) {
+                uint64_t n_unsat = 0;
+                for (size_t c = 1; c <= CAV_MAX_C; ++c) n_unsat += gstat.pcr_unsat[c];
+                const uint64_t* hist = (n_unsat >= 50) ? gstat.pcr_unsat : gstat.pcr_all;
+                CavityInverter inv;
+                inv.fit(eff_m, double(std::max<size_t>(1, umi_mode_len)), k_nb, hist, CAV_MAX_C);
+                if (inv.valid) {
+                    int64_t n_over = 0;
+                    for (size_t ci = 0; ci < n_cells; ++ci) {
+                        int64_t t0i = qr.X_tot.indptr[ci], t1i = qr.X_tot.indptr[ci + 1];
+                        int64_t sp = qr.X_spl.indptr[ci], se = qr.X_spl.indptr[ci + 1];
+                        int64_t up = qr.X_uns.indptr[ci], ue = qr.X_uns.indptr[ci + 1];
+                        int64_t ap = qr.X_amb.indptr[ci], ae = qr.X_amb.indptr[ci + 1];
+                        double row_sum = 0.0;
+                        bool row_changed = false;
+                        for (int64_t ti = t0i; ti < t1i; ++ti) {
+                            double u = double(qr.X_tot.data[ti]);
+                            bool ov = false;
+                            double u_c = inv.invert(u, ov);
+                            if (ov) n_over++;
+                            double sc = (u > 1e-12) ? (u_c / u) : 1.0;
+                            if (std::abs(sc - 1.0) > 1e-7) {
+                                int32_t g = qr.X_tot.indices[ti];
+                                float sf = 0.0f, uf = 0.0f, af = 0.0f;
+                                while (sp < se && qr.X_spl.indices[sp] < g) ++sp;
+                                if (sp < se && qr.X_spl.indices[sp] == g) { sf = static_cast<float>(double(qr.X_spl.data[sp]) * sc); qr.X_spl.data[sp] = sf; }
+                                while (up < ue && qr.X_uns.indices[up] < g) ++up;
+                                if (up < ue && qr.X_uns.indices[up] == g) { uf = static_cast<float>(double(qr.X_uns.data[up]) * sc); qr.X_uns.data[up] = uf; }
+                                while (ap < ae && qr.X_amb.indices[ap] < g) ++ap;
+                                if (ap < ae && qr.X_amb.indices[ap] == g) { af = static_cast<float>(double(qr.X_amb.data[ap]) * sc); qr.X_amb.data[ap] = af; }
+                                float sum_f = sf + uf + af;
+                                qr.X_tot.data[ti] = (sum_f > 0.0f) ? sum_f : static_cast<float>(u_c);
+                                row_changed = true;
+                            }
+                            row_sum += double(qr.X_tot.data[ti]);
+                        }
+                        if (row_changed) qr.obs_umis[ci] = static_cast<float>(row_sum);
+                    }
+                    qr.n_oversaturated_entries = n_over;
+                }
+            }
+        }
+    }
 
     // 5. Output row order is deterministic (content-hashed shard order, sorted lexicographically within each shard).
 
