@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to VERNIER. Numbers come from the README, release notes, and [`benchmarks/numbers.json`](benchmarks/numbers.json).
+
+## Release comparison
+
+| Metric | v0.2.0–v0.2.3 | v0.3.0 / v0.3.1 | v0.4.0 | Notes |
+|---|---:|---:|---:|---|
+| 2M PBMC end-to-end (32 threads) | 20.15 s | 16.48 s | 16.94 s (14.02 s map, 0.87 s quant) | Mapping 14.19 → 14.02 s vs v0.3.1 |
+| PBMC peak RAM: 2M / 20M / 500M records | 4.99 GB / OOM | 6.69 / 6.96 / 6.85 GB | **6.54 GB** (2M) | Same 2.96 GB index and 32-shard spill |
+| PBMC all-expressed / STAR-expressed r | 0.9579 / 0.9760 | 0.9547 / 0.9715 | **0.9610 / 0.9752** | |
+| Cell UMI r / pseudobulk Spearman | 0.9998 / 0.9426 | 0.99984 / 0.9428 | **0.99984 / 0.9513** | +0.85 pp Spearman over v0.3.0 |
+| Unspliced intronic false junctions | 4.37% | 2.76% | **0.00%** | `STAR`: 0.0% |
+| Short-read splice precision (annotated / novel) | 97.8% / 97.2% | 99.67% / 99.49% | **99.85% / 99.30%** | |
+| Short-read splice F1 (annotated / novel / 8 bp overhang) | 85.5% / 68.2% / 88.7% | 83.54% / 58.82% / 59.6% | **88.33% / 75.10% / 81.68%** | `STAR`: 84.09% / 58.67% / 57.0% |
+| ONT 4% / 10% junction F1 | 97.7% / 95.54% | 97.95% / 96.07% | **98.39% / 96.30%** | HiFi 0.3%: 96.33% |
+| Decoys: poly-A / non-repeat / total | 0 / 0 / 12 | 0 / 0 / 35 | **0 / 0 / 0** (of 5k / 900 / 1,100) | |
+| RPL21P16 / RPL9P7 exonic (spliced layer) | 125 / 271 | 1,593 / 889 (482.5 / 189.3, v0.3.1) | **1,414 / 895 (1.4 / 0.0)** | `STARsolo`: 104 / 72 |
+| UMI error: inDrop L = 6, N = 1500 / Drop-seq L = 8, N = 8000 | −59.1% / −40.4% | −59.1% / −40.4% | **−1.72% / −0.65%** | 5-seed mean |
+| Max splice-layer error | — | 1.53e-5 (v0.3.1) | **1.65e-9** | |
+
+## v0.4.0 — 2026-12-17
+
+- **Starvation-free seeding:** annotated junction syncmers get their own anchor budget ahead of high-copy (17–128) genomic postings; word-packed k-mer extraction; deterministic tie-breaking by contig name (2,495/2,506 exact locus and 2,504/2,506 exact gene-set matches under a reversed-contig FASTA). No index change.
+- **Per-gene splice masks and likelihood weights** inside multi-gene equivalence classes (`PackedRec` stays 32 bytes), keeping strict per-cell EM. False spliced-layer UMIs on PBMC 2M pseudogenes drop from 482.5 / 189.3 / 14.7 / 338.1 (RPL21P16 / RPL9P7 / RPS2P5 / RPS27P4) to 1.4 / 0.0 / 1.0 / 0.0.
+- **Per-base Bayesian splice density, strand-aware PWMs, and a linear-extension check:** unspliced false junctions 2.76% → 0.00%; annotated splice F1 83.54% → 88.33% (`STAR` 84.09%); novel splice F1 58.82% → 75.10% (`STAR` 58.67%); 6/8 bp overhang recall 39.76% / 59.60% → 64.47% / 81.68%; ONT 4% F1 97.95% → 98.39%; ONT 10% F1 96.07% → 96.30%; microexon F1 96.73% (novel) and 95.95% (annotated).
+- **Kraft-valid MDL null gate:** a sequential mixture of order 1–3 Krichevsky–Trofimov predictors and a period 1–12 tandem-repeat prior. Total decoy false positives 35/1,100 (3.18%) → 0/1,100, including 0/5,000 poly-A on mini and full GRCh38; PBMC 2M gains 5,250 mapped reads (1,918,551 → 1,923,801).
+- **Cavity inversion for directional UMI saturation:** 5-seed mean saturation error on inDrop (L = 6) −18.89% → +0.37% (N = 200), −35.57% → −1.41% (N = 500), −59.12% → −1.72% (N = 1,500), −46.67% → +3.56% (N = 500, AT skew); on Drop-seq (L = 8) −16.40% → +0.02% (N = 2,000), −40.38% → −0.65% (N = 8,000), −40.21% → +0.64% (N = 4,000, AT skew).
+- PBMC 2M: all-expressed r 0.9610, Spearman 0.9513, 6.54 GB peak RAM, 16.94 s. 27/27 tests pass.
+
+## v0.3.1 — 2026-12-17
+
+- Handles Illumina edge-tile N bursts at the head of untrimmed 151×151 10x 3' v2 FASTQs.
+- Trims UMI boundaries by same-molecule PCR-duplicate agreement, so poly-T read-through no longer inflates UMI length and RAM on untrimmed 150×150 NovaSeq 10x 3' v3 libraries.
+
+## v0.3.0 — 2026-12-17
+
+- **Bounded-RAM external spill:** 32 barcode-hash spill shards (default threshold 4M mapped reads; automatic on 50M–2B-read runs). 500M records (300k barcodes, 104M nonzeros) quantify in 128 s at 6.85 GB peak RAM; 20M real PBMC pairs on GRCh38 peak at 6.96 GB. PBMC 2M quantification 3.95 s → 1.15 s. Bit-exact across thread counts and read shuffles.
+- **Opt-in isoform matrix** (`vernier map --isoforms <out.h5ad>`) and incremental C++ buffer release.
+- **Alignment core:** annotated exon-exon junction syncmers (VER4 memory-mapped index, VER3-compatible); GTF-calibrated bit-scale splice log-odds replacing an overhang mismatch step and a post-hoc junction bonus; CIGAR-counted error model and genome base composition; a single-α (1e-3) exponential-tail null calibration.
+- **Splice results:** annotated precision 99.67%, novel precision 99.49%, annotated microexon F1 94.19% → 95.95%, unspliced false junctions 4.37% → 2.76%, ONT 10% junction F1 95.54% → 96.07%. Trade-offs at the time: annotated F1 85.5% → 83.54%, novel F1 68.2% → 58.82%, 8 bp overhang recall 88.7% → 59.6% (annotated and novel F1 recovered in v0.4.0).
+- **Cell calling:** a scale-invariant Zipf log-rank knee caller (SRX18945634: 96,553 → 2,709 called with 1,797/1,797 author cells recovered; SRX15182493: 3,535 vs 3,484 author cells; PBMC 2M: 1,228).
+- **Assays:** leave-half-out barcode detection for short barcodes (Drop-seq 12+8 bp), barcoded long-read strand calibration, 5' TSO cassettes, and two-way `seqspec` YAML (`--seqspec`, `--export-seqspec`; passes `seqspec check` 0.4.0).
+
+## v0.2.3 — 2026-12-16
+
+- Stricter macOS libc++ source builds, clearer docs on `adata.X` vs exonic layers, and native multi-lane paired-end input (`--r1` / `--r2`).
+
+## v0.2.2 — 2026-12-16
+
+- Compiler-free `py3-none` wheels for Linux x86_64/aarch64 (OpenMP) and macOS arm64/x86_64 (single-threaded), Python 3.10 to 3.14+.
+- Noisy or unmappable reads short-circuit early: 6.98M-read mouse Drop-seq (SRR10480062, 16.4% mapped) went from 530.8 s to ~81 s.
+- Unbarcoded long reads are protected: cassette inference requires ≥ 35% adapter-to-poly-T yield and IQR ≤ 6 bp, so ONT Smart-seq2 (SRR37405342) gives 0 fake barcodes.
+- Ambiguous N bases are treated as a uniform prior; UMIs containing N or with mean Phred error ≥ 0.35 are rejected.
+
+## v0.2.1 — 2026-12-16
+
+- Restored the exact dinucleotide shuffle for bit-exact replay of the archived 2M PBMC matrix.
+
+## v0.2.0 — 2026-12-16
+
+- First release: blind zero-flag chemistry detection, a 39 s / 6.0 GB GRCh38 index build, 20.2 s / 5.0 GB 2M PBMC mapping and quantification, and 4.2× faster real Nanopore alignment than `minimap2`.
+
+## Known limitations in detail
+
+Measured on v0.4.0.
+
+- **Throughput:** 16.94 s on 2M PBMC pairs (14.02 s map + 0.87 s quant, 32 threads): faster than `kallisto|bustools` (22.05 s), within 1.22× of `STARsolo` (13.87 s) at 5.1× lower RAM (6.54 GB vs 33.64 GB). Transcriptome-only `piscem|alevin-fry` is 5.1× faster (3.32 s) when splice junctions, novel exons, and long reads are not needed.
+- **Retro-pseudogenes:** strict per-cell EM is kept because pooled-library EM priors lowered PBMC 2M all-expressed-gene r by 2.10–2.53 pp (collapsing read-through loci such as EEF1G). Exonic totals on exact-sequence retro-pseudogenes stay split: RPL21 / RPL21P16 1,875 / 1,414; RPL9 / RPL9P7 414 / 895; RPS2 / RPS2P5 3,799 / 935; RPS27 / RPS27P4 4,324 / 612 (`STARsolo` EM: 3,566 / 104, 2,924 / 72, 4,848 / 50, 5,128 / 41).
+- **High-error short UMIs:** under extreme saturation with high per-base error (inDrop L = 6, N = 1,500, eps = 0.01), cavity inversion error rises to +7.32% (vs −58.43% with exact-collision inversion), because uncollapsed error singletons sit near the flat peak of the saturation curve.
+- **Unanchored long reads** are counted in `adata.uns["vernier_mapping_stats"]["unanchored_reads"]` rather than given a fake barcode. R1 reads truncated before the UMI, and UMIs with N or mean Phred error ≥ 0.35, are rejected.
+- **`seqspec` export:** variable-length stagger chemistries raise `NotImplementedError` in `export_seqspec` (pass `ChemistrySpec` directly).
+- **Cell calling:** the Zipf knee caller uses total UMI counts only, so two real populations about 10× apart in depth can be split by the single knee; all unfiltered droplets stay in `adata` for expression-based callers such as Meniscus.
+- **GPU:** `VernierGPUAccelerator` accelerates batch open-syncmer lookup on 32-bit (≤ 4.29 Gbp) indexes with bit-exact parity, but is not wired into chaining or alignment. On the 156 Mbp test genome an H100 runs at 0.87× of a 32-core CPU (30.1M vs 34.6M lookups/s).
+- **macOS and huge genomes:** macOS wheels are single-threaded (no external `libomp`); Linux wheels and OpenMP source builds are multi-core. 64-bit coordinates support genomes above 4.29 Gbp, while 32-bit posting offsets cap stored postings at 2³² (~30 Gbp).
