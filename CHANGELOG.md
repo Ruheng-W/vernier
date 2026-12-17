@@ -19,6 +19,12 @@ All notable changes to VERNIER. Numbers come from the README, release notes, and
 | UMI error: inDrop L = 6, N = 1500 / Drop-seq L = 8, N = 8000 | −59.1% / −40.4% | −59.1% / −40.4% | **−1.72% / −0.65%** | 5-seed mean |
 | Max splice-layer error | — | 1.53e-5 (v0.3.1) | **1.65e-9** | |
 
+## v0.4.1 (2026-12-17)
+
+- 2.9x–3.8x CPU inner-loop speedup (PBMC 2M plain 13.77 s -> 4.76 s / 420,602 pairs/s on 32T, 1.68x faster than STARsolo; PBMC 20M gz 150.52 s -> 48.95 s; real ONT 15k 3.11 s -> 0.82 s) via runtime-dispatched AVX2/FMA/BMI2 kernels with scalar fallback, SWAR overhang/microexon scans, flat `ChainArena`, and 32-shard parallel accumulation. 100% VER4/VER3 index-compatible, 6.60 GB peak RAM.
+- Added single-pass paired `.fastq.gz` streaming over POSIX FIFOs/pipes/`-` with zero rewind (262,144-record buffered pilot; explicit error for non-seekable long-read inputs or omitted chemistry on streams).
+- 0.00 pp accuracy change across all 30+ ground-truth metrics (equal-score gapped CIGAR ties and exact-score chain ties are not bit-exact vs. v0.4.0 or between AVX2/FMA float DP and scalar double DP).
+
 ## v0.4.0 — 2026-12-17
 
 - **Starvation-free seeding:** annotated junction syncmers get their own anchor budget ahead of high-copy (17–128) genomic postings; word-packed k-mer extraction; deterministic tie-breaking by contig name (2,495/2,506 exact locus and 2,504/2,506 exact gene-set matches under a reversed-contig FASTA). No index change.

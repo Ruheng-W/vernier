@@ -23,6 +23,12 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define VERNIER_HAS_X86_SIMD 1
+#else
+#define VERNIER_HAS_X86_SIMD 0
+#endif
 #include <chrono>
 #ifdef _OPENMP
 #include <omp.h>
@@ -47,14 +53,24 @@ static inline void omp_destroy_lock(omp_lock_t*) {}
 
 namespace vernier {
 
+static constexpr std::array<uint8_t, 256> make_base2bit_lut() {
+    std::array<uint8_t, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = 4;
+    t['A'] = t['a'] = 0; t['C'] = t['c'] = 1; t['G'] = t['g'] = 2; t['T'] = t['t'] = 3;
+    return t;
+}
+static constexpr std::array<uint8_t, 256> BASE2BIT_LUT = make_base2bit_lut();
+
+static constexpr std::array<char, 256> make_revcomp_lut() {
+    std::array<char, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = 'N';
+    t['A'] = t['a'] = 'T'; t['C'] = t['c'] = 'G'; t['G'] = t['g'] = 'C'; t['T'] = t['t'] = 'A';
+    return t;
+}
+static constexpr std::array<char, 256> REVCOMP_LUT = make_revcomp_lut();
+
 static inline uint8_t base2bit(char c) {
-    switch (c) {
-        case 'A': case 'a': return 0;
-        case 'C': case 'c': return 1;
-        case 'G': case 'g': return 2;
-        case 'T': case 't': return 3;
-        default: return 4;
-    }
+    return BASE2BIT_LUT[static_cast<unsigned char>(c)];
 }
 
 static inline char bit2base(uint8_t b) {
@@ -62,19 +78,22 @@ static inline char bit2base(uint8_t b) {
     return T[b & 3];
 }
 
+static inline void revcomp_into(const std::string& s, std::string& r) {
+    const size_t n = s.size();
+    r.resize(n);
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(s.data());
+    char* dst = r.data();
+    for (size_t i = 0; i < n; ++i) dst[i] = REVCOMP_LUT[src[n - 1 - i]];
+}
+
 static inline std::string revcomp(const std::string& s) {
-    std::string r(s.size(), 'N');
-    for (size_t i = 0; i < s.size(); ++i) {
-        char c = s[s.size() - 1 - i];
-        switch (c) {
-            case 'A': case 'a': r[i] = 'T'; break;
-            case 'C': case 'c': r[i] = 'G'; break;
-            case 'G': case 'g': r[i] = 'C'; break;
-            case 'T': case 't': r[i] = 'A'; break;
-            default: r[i] = 'N'; break;
-        }
-    }
+    std::string r;
+    revcomp_into(s, r);
     return r;
+}
+
+static inline int floor_log2_u64(uint64_t x) {
+    return (x <= 1ULL) ? 0 : (63 - __builtin_clzll(x));
 }
 
 static inline uint64_t mix64(uint64_t x) {
@@ -100,6 +119,522 @@ struct ArrayView {
     inline const T* data() const { return ptr; }
 };
 
+
+#if VERNIER_HAS_X86_SIMD
+static inline bool cpu_has_avx2() {
+    static const bool has = []() {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return has;
+}
+
+__attribute__((target("avx2")))
+static inline __m256i avx2_eq_base(__m256i word, __m256i rep, __m256i mask55) {
+    __m256i x = _mm256_xor_si256(word, rep);
+    return _mm256_andnot_si256(_mm256_or_si256(x, _mm256_srli_epi64(x, 1)), mask55);
+}
+
+__attribute__((target("avx2")))
+static inline __m256i avx2_shrd4(__m256i w0, __m256i w1, int sh) {
+    // 64-bit funnel right shift across w0 and w1 (sh in {2,4,6,8,10})
+    return _mm256_or_si256(_mm256_srli_epi64(w0, sh), _mm256_slli_epi64(w1, 64 - sh));
+}
+
+template <typename Fn>
+__attribute__((target("avx2")))
+static inline void scan_kmer6_lsb_fwd_avx2(const uint64_t* bits, uint64_t nb, uint64_t lo, uint64_t hi, const uint8_t b[6], Fn&& fn) {
+    constexpr uint64_t REP = 0x5555555555555555ULL;
+    const __m256i mask55 = _mm256_set1_epi64x(static_cast<long long>(REP));
+    const __m256i r0 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[0]) * REP));
+    const __m256i r1 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[1]) * REP));
+    const __m256i r2 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[2]) * REP));
+    const __m256i r3 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[3]) * REP));
+    const __m256i r4 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[4]) * REP));
+    const __m256i r5 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[5]) * REP));
+    uint64_t wi = lo >> 5;
+    const uint64_t w_hi = (hi - 1) >> 5;
+    while (wi + 4 < nb && wi + 3 <= w_hi) {
+        __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + wi));
+        __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + wi + 1));
+        __m256i m = avx2_eq_base(w0, r0, mask55);
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 2), r1, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 4), r2, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 6), r3, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 8), r4, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 10), r5, mask55));
+        if (__builtin_expect(!_mm256_testz_si256(m, m), 0)) {
+            alignas(32) uint64_t lanes[4];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), m);
+            for (int k = 0; k < 4; ++k) {
+                uint64_t mk = lanes[k];
+                uint64_t base_p = (wi + static_cast<uint64_t>(k)) << 5;
+                while (mk) {
+                    uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(mk)) >> 1;
+                    uint64_t p = base_p + lane;
+                    if (p >= lo && p < hi) fn(p);
+                    mk &= mk - 1;
+                }
+            }
+        }
+        wi += 4;
+    }
+    const uint64_t s0 = uint64_t(b[0]) * REP, s1 = uint64_t(b[1]) * REP, s2 = uint64_t(b[2]) * REP;
+    const uint64_t s3 = uint64_t(b[3]) * REP, s4 = uint64_t(b[4]) * REP, s5 = uint64_t(b[5]) * REP;
+    auto eq = [](uint64_t w, uint64_t r) { uint64_t x = w ^ r; return ~(x | (x >> 1)) & REP; };
+    for (; wi <= w_hi; ++wi) {
+        uint64_t w0 = bits[wi], w1 = (wi + 1 < nb) ? bits[wi + 1] : 0ULL;
+        uint64_t m = eq(w0, s0) & eq((w0 >> 2) | (w1 << 62), s1) & eq((w0 >> 4) | (w1 << 60), s2)
+                   & eq((w0 >> 6) | (w1 << 58), s3) & eq((w0 >> 8) | (w1 << 56), s4) & eq((w0 >> 10) | (w1 << 54), s5);
+        uint64_t base_p = wi << 5;
+        while (m) {
+            uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(m)) >> 1;
+            uint64_t p = base_p + lane;
+            if (p >= lo && p < hi) fn(p);
+            m &= m - 1;
+        }
+    }
+}
+
+template <typename Fn>
+__attribute__((target("avx2")))
+static inline void scan_kmer6_lsb_rev_avx2(const uint64_t* bits, uint64_t nb, uint64_t lo, uint64_t hi, const uint8_t b[6], Fn&& fn) {
+    constexpr uint64_t REP = 0x5555555555555555ULL;
+    const __m256i mask55 = _mm256_set1_epi64x(static_cast<long long>(REP));
+    const __m256i r0 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[0]) * REP));
+    const __m256i r1 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[1]) * REP));
+    const __m256i r2 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[2]) * REP));
+    const __m256i r3 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[3]) * REP));
+    const __m256i r4 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[4]) * REP));
+    const __m256i r5 = _mm256_set1_epi64x(static_cast<long long>(uint64_t(b[5]) * REP));
+    const uint64_t w_lo = lo >> 5;
+    uint64_t wi = (hi - 1) >> 5;
+    while (wi >= w_lo + 3 && wi + 1 < nb) {
+        uint64_t ws = wi - 3;
+        __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + ws));
+        __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bits + ws + 1));
+        __m256i m = avx2_eq_base(w0, r0, mask55);
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 2), r1, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 4), r2, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 6), r3, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 8), r4, mask55));
+        m = _mm256_and_si256(m, avx2_eq_base(avx2_shrd4(w0, w1, 10), r5, mask55));
+        if (__builtin_expect(!_mm256_testz_si256(m, m), 0)) {
+            alignas(32) uint64_t lanes[4];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), m);
+            for (int k = 3; k >= 0; --k) {
+                uint64_t mk = lanes[k];
+                uint64_t base_p = (ws + static_cast<uint64_t>(k)) << 5;
+                while (mk) {
+                    uint32_t lane = static_cast<uint32_t>(63 - __builtin_clzll(mk)) >> 1;
+                    uint64_t p = base_p + lane;
+                    if (p >= lo && p < hi) fn(p);
+                    mk ^= (1ULL << (lane << 1));
+                }
+            }
+        }
+        if (wi < w_lo + 4) return;
+        wi -= 4;
+    }
+    const uint64_t s0 = uint64_t(b[0]) * REP, s1 = uint64_t(b[1]) * REP, s2 = uint64_t(b[2]) * REP;
+    const uint64_t s3 = uint64_t(b[3]) * REP, s4 = uint64_t(b[4]) * REP, s5 = uint64_t(b[5]) * REP;
+    auto eq = [](uint64_t w, uint64_t r) { uint64_t x = w ^ r; return ~(x | (x >> 1)) & REP; };
+    for (; ; --wi) {
+        uint64_t w0 = bits[wi], w1 = (wi + 1 < nb) ? bits[wi + 1] : 0ULL;
+        uint64_t m = eq(w0, s0) & eq((w0 >> 2) | (w1 << 62), s1) & eq((w0 >> 4) | (w1 << 60), s2)
+                   & eq((w0 >> 6) | (w1 << 58), s3) & eq((w0 >> 8) | (w1 << 56), s4) & eq((w0 >> 10) | (w1 << 54), s5);
+        uint64_t base_p = wi << 5;
+        while (m) {
+            uint32_t lane = static_cast<uint32_t>(63 - __builtin_clzll(m)) >> 1;
+            uint64_t p = base_p + lane;
+            if (p >= lo && p < hi) fn(p);
+            m ^= (1ULL << (lane << 1));
+        }
+        if (wi == w_lo) break;
+    }
+}
+#endif
+
+
+#if VERNIER_HAS_X86_SIMD
+static inline bool cpu_has_avx2_fma() {
+    static const bool has = []() {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
+    }();
+    return has;
+}
+
+static inline bool cpu_has_avx2_bmi2() {
+    static const bool has = []() {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("bmi2") != 0;
+    }();
+    return has;
+}
+
+// Fast 8-wide float AVX2 horizontal prefix-max for Dc[c] = max(Mc[c-1] + go, Dc[c-1] + ge)
+// Given v_in[k] = Mc[c_base + k - 1] + go (for k=0..7) and carry = Dc[c_base - 1] + ge:
+// Returns Dc[c_base + k] for k=0..7 using 3 log2(8) shift+max steps!
+__attribute__((target("avx2,fma")))
+static inline __m256 avx2_prefix_max_8f(__m256 v, float ge, float carry_in) {
+    alignas(32) float neg_arr[8] = {carry_in, -1e15f, -1e15f, -1e15f, -1e15f, -1e15f, -1e15f, -1e15f};
+    v = _mm256_max_ps(v, _mm256_load_ps(neg_arr));
+    const __m256i vnegi = _mm256_castps_si256(_mm256_set1_ps(-1e15f));
+    {
+        __m256i xi = _mm256_castps_si256(v);
+        __m256i lo = _mm256_permute2x128_si256(vnegi, xi, 0x21);
+        __m256 s1 = _mm256_castsi256_ps(_mm256_alignr_epi8(xi, lo, 12));
+        v = _mm256_max_ps(v, _mm256_add_ps(s1, _mm256_set1_ps(ge)));
+    }
+    {
+        __m256i xi = _mm256_castps_si256(v);
+        __m256i lo = _mm256_permute2x128_si256(vnegi, xi, 0x21);
+        __m256 s2 = _mm256_castsi256_ps(_mm256_alignr_epi8(xi, lo, 8));
+        v = _mm256_max_ps(v, _mm256_add_ps(s2, _mm256_set1_ps(2.0f * ge)));
+    }
+    {
+        __m256i xi = _mm256_castps_si256(v);
+        __m256 s4 = _mm256_castsi256_ps(_mm256_permute2x128_si256(vnegi, xi, 0x21));
+        v = _mm256_max_ps(v, _mm256_add_ps(s4, _mm256_set1_ps(4.0f * ge)));
+    }
+    return v;
+}
+
+__attribute__((target("avx2,fma")))
+static inline void snap_dp_fwd_avx2(
+    int span, const uint8_t* q_arr, const uint8_t* rb_L,
+    double go_d, double ge_d, double mm_m_d, double mm_x_d,
+    double f_best[][13], double* f_rmax
+) {
+    constexpr int B = 6, W = 13, WP = 15, STR = 24;
+    const float NEG = -1e15f;
+    const float go = static_cast<float>(go_d), ge = static_cast<float>(ge_d);
+    const float mm_m = static_cast<float>(mm_m_d), mm_x = static_cast<float>(mm_x_d);
+    const __m256 vgo = _mm256_set1_ps(go), vge = _mm256_set1_ps(ge);
+    const __m256 vm = _mm256_set1_ps(mm_m), vx = _mm256_set1_ps(mm_x), vneg = _mm256_set1_ps(NEG);
+    alignas(32) float rbuf[6 * STR];
+    for (int t = 0; t < 6 * STR; ++t) rbuf[t] = NEG;
+    float *Mp = rbuf, *Ip = rbuf + STR, *Dp = rbuf + 2 * STR;
+    float *Mc = rbuf + 3 * STR, *Ic = rbuf + 4 * STR, *Dc = rbuf + 5 * STR;
+    Mp[B + 1] = 0.0f;
+    for (int off = 1; off <= B; ++off) Dp[off + B + 1] = go + float(off - 1) * ge;
+    const __m256i v4 = _mm256_set1_epi32(4);
+    for (int i = 1; i < span; ++i) {
+        const __m256i vq = _mm256_set1_epi32(int(q_arr[i - 1]));
+        const uint8_t* rl = rb_L + (i - 1);
+        Mc[0] = Ic[0] = Dc[0] = Mc[WP - 1] = Ic[WP - 1] = Dc[WP - 1] = NEG;
+        // 2x 8-wide AVX2 covers oi = 0..12 (cols 1..13)
+        for (int oi = 0; oi < 16; oi += 8) {
+            const int c = oi + 1;
+            __m256 ic = _mm256_max_ps(_mm256_add_ps(_mm256_loadu_ps(Mp + c + 1), vgo),
+                                      _mm256_add_ps(_mm256_loadu_ps(Ip + c + 1), vge));
+            _mm256_storeu_ps(Ic + c, ic);
+            __m128i rb8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rl + oi));
+            __m256i rbi = _mm256_cvtepu8_epi32(rb8);
+            __m256 eq_m = _mm256_castsi256_ps(_mm256_cmpeq_epi32(rbi, vq));
+            __m256 valid_m = _mm256_castsi256_ps(_mm256_cmpgt_epi32(v4, rbi));
+            __m256 sub = _mm256_blendv_ps(vx, vm, eq_m);
+            __m256 pm = _mm256_max_ps(_mm256_loadu_ps(Mp + c),
+                        _mm256_max_ps(_mm256_loadu_ps(Ip + c), _mm256_loadu_ps(Dp + c)));
+            __m256 mc = _mm256_blendv_ps(vneg, _mm256_add_ps(pm, sub), valid_m);
+            _mm256_storeu_ps(Mc + c, mc);
+        }
+        Mc[WP - 1] = Ic[WP - 1] = NEG;
+        // Vectorized prefix-max Dc for cols 1..8 and 9..13
+        __m256 d0 = avx2_prefix_max_8f(_mm256_add_ps(_mm256_loadu_ps(Mc + 0), vgo), ge, NEG);
+        _mm256_storeu_ps(Dc + 1, d0);
+        float c8 = Dc[8] + ge;
+        __m256 d1 = avx2_prefix_max_8f(_mm256_add_ps(_mm256_loadu_ps(Mc + 8), vgo), ge, c8);
+        _mm256_storeu_ps(Dc + 9, d1);
+        Dc[WP - 1] = NEG;
+        float rm = NEG;
+        for (int oi = 0; oi < W; ++oi) {
+            const int c = oi + 1;
+            float fb = std::max(Mc[c], std::max(Ic[c], Dc[c]));
+            f_best[i][oi] = double(fb);
+            if (fb > rm) rm = fb;
+        }
+        f_rmax[i] = double(rm);
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline void snap_dp_bwd_avx2(
+    int span, const uint8_t* q_arr, const uint8_t* rb_R,
+    double go_d, double ge_d, double mm_m_d, double mm_x_d,
+    double b_best[][13], double* b_rmax
+) {
+    constexpr int B = 6, W = 13, WP = 15, STR = 24;
+    const float NEG = -1e15f;
+    const float go = static_cast<float>(go_d), ge = static_cast<float>(ge_d);
+    const float mm_m = static_cast<float>(mm_m_d), mm_x = static_cast<float>(mm_x_d);
+    const __m256 vgo = _mm256_set1_ps(go), vge = _mm256_set1_ps(ge);
+    const __m256 vm = _mm256_set1_ps(mm_m), vx = _mm256_set1_ps(mm_x), vneg = _mm256_set1_ps(NEG);
+    alignas(32) float rbuf[6 * STR];
+    for (int t = 0; t < 6 * STR; ++t) rbuf[t] = NEG;
+    float *Mp = rbuf, *Ip = rbuf + STR, *Dp = rbuf + 2 * STR;
+    float *Mc = rbuf + 3 * STR, *Ic = rbuf + 4 * STR, *Dc = rbuf + 5 * STR;
+    Mp[B + 1] = 0.0f;
+    for (int off = 1; off <= B; ++off) Dp[off + B + 1] = go + float(off - 1) * ge;
+    const __m256i v4 = _mm256_set1_epi32(4);
+    // Reverse rb_R into local stack buffer once so inner loop loads contiguous forward!
+    uint8_t rr_rev[96];
+    const int r_total = span + 2 * B + 3;
+    for (int k = 0; k < r_total; ++k) rr_rev[k] = rb_R[r_total - 1 - k];
+    for (int i = 1; i < span; ++i) {
+        const __m256i vq = _mm256_set1_epi32(int(q_arr[span - i]));
+        // rpb_idx = span - i + 2*B + 2 - oi -> reversed idx = (span + 2*B + 2) - (span - i + 2*B + 2 - oi) = i + oi
+        const uint8_t* rr = rr_rev + i;
+        Mc[0] = Ic[0] = Dc[0] = Mc[WP - 1] = Ic[WP - 1] = Dc[WP - 1] = NEG;
+        for (int oi = 0; oi < 16; oi += 8) {
+            const int c = oi + 1;
+            __m256 ic = _mm256_max_ps(_mm256_add_ps(_mm256_loadu_ps(Mp + c + 1), vgo),
+                                      _mm256_add_ps(_mm256_loadu_ps(Ip + c + 1), vge));
+            _mm256_storeu_ps(Ic + c, ic);
+            __m128i rb8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rr + oi));
+            __m256i rbi = _mm256_cvtepu8_epi32(rb8);
+            __m256 eq_m = _mm256_castsi256_ps(_mm256_cmpeq_epi32(rbi, vq));
+            __m256 valid_m = _mm256_castsi256_ps(_mm256_cmpgt_epi32(v4, rbi));
+            __m256 sub = _mm256_blendv_ps(vx, vm, eq_m);
+            __m256 pm = _mm256_max_ps(_mm256_loadu_ps(Mp + c),
+                        _mm256_max_ps(_mm256_loadu_ps(Ip + c), _mm256_loadu_ps(Dp + c)));
+            __m256 mc = _mm256_blendv_ps(vneg, _mm256_add_ps(pm, sub), valid_m);
+            _mm256_storeu_ps(Mc + c, mc);
+        }
+        Mc[WP - 1] = Ic[WP - 1] = NEG;
+        __m256 d0 = avx2_prefix_max_8f(_mm256_add_ps(_mm256_loadu_ps(Mc + 0), vgo), ge, NEG);
+        _mm256_storeu_ps(Dc + 1, d0);
+        float c8 = Dc[8] + ge;
+        __m256 d1 = avx2_prefix_max_8f(_mm256_add_ps(_mm256_loadu_ps(Mc + 8), vgo), ge, c8);
+        _mm256_storeu_ps(Dc + 9, d1);
+        Dc[WP - 1] = NEG;
+        float rm = NEG;
+        for (int oi = 0; oi < W; ++oi) {
+            const int c = oi + 1;
+            float bb = std::max(Mc[c], std::max(Ic[c], Dc[c]));
+            b_best[i][oi] = double(bb);
+            if (bb > rm) rm = bb;
+        }
+        b_rmax[i] = double(rm);
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline double exon_dp_score_avx2(
+    int ql, int rl, int band, const uint8_t* qarr, const uint8_t* rarr,
+    double go_d, double ge_d, double mm_m_d, double mm_x_d
+) {
+    const float NEG = -1e15f;
+    const float go = static_cast<float>(go_d), ge = static_cast<float>(ge_d);
+    const float mm_m = static_cast<float>(mm_m_d), mm_x = static_cast<float>(mm_x_d);
+    const __m256 vgo = _mm256_set1_ps(go), vge = _mm256_set1_ps(ge);
+    const __m256 vm = _mm256_set1_ps(mm_m), vx = _mm256_set1_ps(mm_x);
+    const int W = 2 * band + 1, WP = W + 2;
+    const int stride = (WP + 15) & ~7;
+    alignas(32) float dp_stk[6 * 336];
+    for (int t = 0; t < 6 * stride; ++t) dp_stk[t] = NEG;
+    float *Mp = dp_stk, *Ip = dp_stk + stride, *Dp = dp_stk + 2 * stride;
+    float *Mc = dp_stk + 3 * stride, *Ic = dp_stk + 4 * stride, *Dc = dp_stk + 5 * stride;
+    Mp[band + 1] = 0.0f;
+    for (int j = 1; j <= std::min(rl, band); ++j) Dp[j + band + 1] = go + float(j - 1) * ge;
+    for (int i = 1; i <= ql; ++i) {
+        const int j_lo = std::max(0, i - band), j_hi = std::min(rl, i + band);
+        const uint8_t qb = qarr[i - 1];
+        const __m256i vq = _mm256_set1_epi32(qb < 4 ? int(qb) : 99);
+        const int k_lo = j_lo - i + band, k_hi = j_hi - i + band;
+        Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = NEG;
+        Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
+        const int j_start = (j_lo == 0) ? 1 : j_lo;
+        if (j_lo == 0) {
+            const int c0 = k_lo + 1;
+            Mc[c0] = Dc[c0] = NEG;
+            Ic[c0] = go + float(i - 1) * ge;
+        }
+        const int c_off = band - i + 1;
+        int j = j_start;
+        for (; j + 7 <= j_hi; j += 8) {
+            const int c = j + c_off;
+            __m256 ic = _mm256_max_ps(_mm256_add_ps(_mm256_loadu_ps(Mp + c + 1), vgo),
+                                      _mm256_add_ps(_mm256_loadu_ps(Ip + c + 1), vge));
+            _mm256_storeu_ps(Ic + c, ic);
+            __m128i rb8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rarr + j - 1));
+            __m256i rbi = _mm256_cvtepu8_epi32(rb8);
+            __m256 eq_m = _mm256_castsi256_ps(_mm256_cmpeq_epi32(rbi, vq));
+            __m256 sub = _mm256_blendv_ps(vx, vm, eq_m);
+            __m256 pm = _mm256_max_ps(_mm256_loadu_ps(Mp + c),
+                        _mm256_max_ps(_mm256_loadu_ps(Ip + c), _mm256_loadu_ps(Dp + c)));
+            _mm256_storeu_ps(Mc + c, _mm256_add_ps(pm, sub));
+            float carry = (c > k_lo + 1) ? (Dc[c - 1] + ge) : NEG;
+            __m256 dc = avx2_prefix_max_8f(_mm256_add_ps(_mm256_loadu_ps(Mc + c - 1), vgo), ge, carry);
+            _mm256_storeu_ps(Dc + c, dc);
+        }
+        for (; j <= j_hi; ++j) {
+            const int c = j + c_off;
+            Ic[c] = std::max(Mp[c + 1] + go, Ip[c + 1] + ge);
+            Dc[c] = std::max(Mc[c - 1] + go, Dc[c - 1] + ge);
+            Mc[c] = std::max(Mp[c], std::max(Ip[c], Dp[c])) + ((qb < 4 && qb == rarr[j - 1]) ? mm_m : mm_x);
+        }
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+    }
+    const int end_c = (rl - ql) + band + 1;
+    return double(std::max(Mp[end_c], std::max(Ip[end_c], Dp[end_c])));
+}
+
+__attribute__((target("avx2,fma")))
+static inline std::tuple<double, uint8_t> exon_dp_bt_avx2(
+    int ql, int rl, int band, const uint8_t* qarr, const uint8_t* rarr,
+    double go_d, double ge_d, double mm_m_d, double mm_x_d, uint8_t* bt
+) {
+    const float NEG = -1e15f;
+    const float go = static_cast<float>(go_d), ge = static_cast<float>(ge_d);
+    const float mm_m = static_cast<float>(mm_m_d), mm_x = static_cast<float>(mm_x_d);
+    const __m256 vgo = _mm256_set1_ps(go), vge = _mm256_set1_ps(ge);
+    const __m256 vm = _mm256_set1_ps(mm_m), vx = _mm256_set1_ps(mm_x);
+    const int W = 2 * band + 1, WP = W + 2;
+    const int stride = (WP + 15) & ~7;
+    alignas(32) float dp_stk[6 * 336];
+    for (int t = 0; t < 6 * stride; ++t) dp_stk[t] = NEG;
+    float *Mp = dp_stk, *Ip = dp_stk + stride, *Dp = dp_stk + 2 * stride;
+    float *Mc = dp_stk + 3 * stride, *Ic = dp_stk + 4 * stride, *Dc = dp_stk + 5 * stride;
+    Mp[band + 1] = 0.0f;
+    bt[band] = 0;
+    for (int j = 1; j <= std::min(rl, band); ++j) {
+        Dp[j + band + 1] = go + float(j - 1) * ge;
+        bt[j + band] = (j > 1) ? 8 : 0;
+    }
+    for (int i = 1; i <= ql; ++i) {
+        const int j_lo = std::max(0, i - band), j_hi = std::min(rl, i + band);
+        const uint8_t qb = qarr[i - 1];
+        const __m256i vq = _mm256_set1_epi32(qb < 4 ? int(qb) : 99);
+        uint8_t* bt_row = bt + size_t(i) * size_t(W);
+        const int k_lo = j_lo - i + band, k_hi = j_hi - i + band;
+        Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = NEG;
+        Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
+        const int j_start = (j_lo == 0) ? 1 : j_lo;
+        if (j_lo == 0) {
+            const int c0 = k_lo + 1;
+            Mc[c0] = Dc[c0] = NEG;
+            Ic[c0] = go + float(i - 1) * ge;
+            bt_row[k_lo] = (i > 1) ? 4 : 0;
+        }
+        const int k_off = band - i;
+        int j = j_start;
+        for (; j + 7 <= j_hi; j += 8) {
+            const int k = j + k_off;
+            const int c = k + 1;
+            __m256 fm = _mm256_add_ps(_mm256_loadu_ps(Mp + c + 1), vgo);
+            __m256 fi = _mm256_add_ps(_mm256_loadu_ps(Ip + c + 1), vge);
+            __m256 fi_ge = _mm256_cmp_ps(fi, fm, _CMP_GE_OQ);
+            _mm256_storeu_ps(Ic + c, _mm256_blendv_ps(fm, fi, fi_ge));
+            __m256 mpv = _mm256_loadu_ps(Mp + c);
+            __m256 ipv = _mm256_loadu_ps(Ip + c);
+            __m256 dpv = _mm256_loadu_ps(Dp + c);
+            __m256 ip_gt = _mm256_cmp_ps(ipv, mpv, _CMP_GT_OQ);
+            __m256 pm1 = _mm256_blendv_ps(mpv, ipv, ip_gt);
+            __m256 dp_gt = _mm256_cmp_ps(dpv, pm1, _CMP_GT_OQ);
+            __m256 pm2 = _mm256_blendv_ps(pm1, dpv, dp_gt);
+            __m128i rb8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rarr + j - 1));
+            __m256i rbi = _mm256_cvtepu8_epi32(rb8);
+            __m256 eq_m = _mm256_castsi256_ps(_mm256_cmpeq_epi32(rbi, vq));
+            _mm256_storeu_ps(Mc + c, _mm256_add_ps(pm2, _mm256_blendv_ps(vx, vm, eq_m)));
+            __m256 dm = _mm256_add_ps(_mm256_loadu_ps(Mc + c - 1), vgo);
+            float carry = (c > k_lo + 1) ? (Dc[c - 1] + ge) : NEG;
+            __m256 dc = avx2_prefix_max_8f(dm, ge, carry);
+            _mm256_storeu_ps(Dc + c, dc);
+            // dd_prev[u] = Dc[c + u - 1] + ge >= Mc[c + u - 1] + go
+            __m256 dd_prev = _mm256_add_ps(_mm256_loadu_ps(Dc + c - 1), vge);
+            __m256 dd_ge = _mm256_cmp_ps(dd_prev, dm, _CMP_GE_OQ);
+            // Pack 8x 4-bit bt flags via SIMD movemask or 8-bit integer ops
+            __m256i f_i = _mm256_and_si256(_mm256_castps_si256(fi_ge), _mm256_set1_epi32(4));
+            __m256i f_d = _mm256_and_si256(_mm256_castps_si256(dd_ge), _mm256_set1_epi32(8));
+            __m256i f_m1 = _mm256_and_si256(_mm256_castps_si256(ip_gt), _mm256_set1_epi32(1));
+            __m256i f_m = _mm256_or_si256(_mm256_andnot_si256(_mm256_castps_si256(dp_gt), f_m1),
+                                          _mm256_and_si256(_mm256_castps_si256(dp_gt), _mm256_set1_epi32(2)));
+            __m256i fl32 = _mm256_or_si256(_mm256_or_si256(f_i, f_d), f_m);
+            __m128i fl16 = _mm_packus_epi32(_mm256_castsi256_si128(fl32), _mm256_extracti128_si256(fl32, 1));
+            __m128i fl8 = _mm_packus_epi16(fl16, fl16);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(bt_row + k), fl8);
+        }
+        for (; j <= j_hi; ++j) {
+            const int k = j + k_off;
+            const int c = k + 1;
+            float fm = Mp[c + 1] + go, fi = Ip[c + 1] + ge;
+            uint8_t fl = (fi >= fm) ? 4 : 0;
+            Ic[c] = (fi >= fm) ? fi : fm;
+            float dm = Mc[c - 1] + go, dd = Dc[c - 1] + ge;
+            if (dd >= dm) { Dc[c] = dd; fl |= 8; } else Dc[c] = dm;
+            float pm = Mp[c]; uint8_t mp = 0;
+            if (Ip[c] > pm) { pm = Ip[c]; mp = 1; }
+            if (Dp[c] > pm) { pm = Dp[c]; mp = 2; }
+            Mc[c] = pm + ((qb < 4 && qb == rarr[j - 1]) ? mm_m : mm_x);
+            bt_row[k] = static_cast<uint8_t>(fl | mp);
+        }
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+    }
+    const int end_c = (rl - ql) + band + 1;
+    float best_sc = Mp[end_c]; uint8_t state = 0;
+    if (Ip[end_c] > best_sc) { best_sc = Ip[end_c]; state = 1; }
+    if (Dp[end_c] > best_sc) { best_sc = Dp[end_c]; state = 2; }
+    return {double(best_sc), state};
+}
+
+__attribute__((target("avx2")))
+static inline void chain_dp_comp_avx2(
+    size_t cs, size_t ce, uint64_t cur_c_lo, uint64_t max_intron,
+    const uint64_t* r_a, const uint32_t* q_a, const uint32_t* l_a,
+    const double* w_arr, const double* self_arr, const double* intron_logp,
+    double* dp, int32_t* parent
+) {
+    constexpr size_t max_look = 128ULL;
+    for (size_t i = cs; i < ce; ++i) {
+        const uint64_t r_i = r_a[i];
+        const uint32_t q_i = q_a[i];
+        const uint32_t len_i = l_a[i];
+        const double w_i = w_arr[i];
+        const double max_gain = self_arr[i];
+        const uint64_t min_r = (r_i > max_intron && r_i - max_intron > cur_c_lo) ? (r_i - max_intron) : cur_c_lo;
+        double best = max_gain;
+        double thresh = 0.0;
+        int32_t best_p = -1;
+        size_t look = 0;
+        for (int64_t j = int64_t(i) - 1; j >= int64_t(cs) && look < max_look; --j) {
+            const uint64_t r_j = r_a[j];
+            if (r_j < min_r) break;
+            const uint32_t q_j = q_a[j];
+            if (q_j >= q_i || r_j >= r_i) continue;
+            ++look;
+            const double dpj = dp[j];
+            if (dpj <= thresh) continue;
+            const int64_t dq = int64_t(q_i - q_j);
+            const int64_t dr = int64_t(r_i - r_j);
+            const int64_t len_j = int64_t(l_a[j]);
+            const int64_t gap_q = dq - len_j;
+            if (gap_q > 4000) continue;
+            const int64_t gap_r = dr - len_j;
+            const int64_t dd = dr - dq;
+            const int64_t span = std::min<int64_t>(int64_t(len_i), std::min(dq, dr));
+            if (span <= 0) continue;
+            const double gain = double(span) * w_i;
+            double pen;
+            if (dd >= -35 && dd <= 35) {
+                pen = 0.65 * double(std::abs(dd)) + (gap_q > 0 ? 0.04 * double(gap_q) : 0.0);
+            } else if (dd > 35 && gap_r > 20 && gap_q >= -20) {
+                int lb = std::min(25, (dd <= 1) ? 0 : (63 - __builtin_clzll(static_cast<uint64_t>(dd))));
+                pen = (-intron_logp[lb] + 2.0) + (gap_q > 0 ? 0.06 * double(gap_q) : 0.0);
+            } else {
+                pen = 2.5 * double(std::abs(dd)) + (gap_q > 0 ? 0.8 * double(gap_q) : 0.0);
+            }
+            const double cand = dpj + gain - pen;
+            if (cand > best) { best = cand; thresh = best - max_gain; best_p = static_cast<int32_t>(j); }
+        }
+        dp[i] = best; parent[i] = best_p;
+    }
+}
+#endif
+
 struct ChromInfo {
     std::string name;
     uint64_t offset = 0;
@@ -109,9 +644,27 @@ struct ChromInfo {
 struct PackedGenome {
     ArrayView<uint64_t> bits;                        // 0.25 B/bp -> 0.775 GB on GRCh38 (mmap-able!)
     std::vector<std::pair<uint64_t, uint64_t>> n_runs;
+    std::vector<uint64_t> n_mb_bits; // 1 bit per 1-Mb block (388 B on GRCh38) for O(1) N-free fast path
+    std::vector<uint64_t> chrom_ends; // flat chroms[i].offset + length + 64 (or next offset) for L1-resident search
     std::vector<ChromInfo> chroms;
     std::unordered_map<std::string, uint32_t> chrom_id;
     uint64_t total_len = 0;
+
+    void build_fast_tables() {
+        size_t n_blocks = static_cast<size_t>((total_len >> 20) + 2ULL);
+        n_mb_bits.assign((n_blocks + 63ULL) >> 6, 0ULL);
+        for (const auto& iv : n_runs) {
+            if (iv.second <= iv.first) continue;
+            uint64_t b0 = iv.first >> 20;
+            uint64_t b1 = (iv.second - 1ULL) >> 20;
+            if (b1 >= n_blocks) b1 = n_blocks - 1;
+            for (uint64_t b = b0; b <= b1; ++b) n_mb_bits[b >> 6] |= (1ULL << (b & 63ULL));
+        }
+        chrom_ends.resize(chroms.size());
+        for (size_t i = 0; i < chroms.size(); ++i) {
+            chrom_ends[i] = (i + 1 < chroms.size()) ? chroms[i + 1].offset : total_len;
+        }
+    }
     double bg_freq[4] = {0.25, 0.25, 0.25, 0.25};
 
     // 2-Pass Streaming FASTA Loader: NEVER holds 3.1 GB ASCII in memory (~0.78 GB peak RAM!)
@@ -234,10 +787,26 @@ struct PackedGenome {
         }
         if (n_runs.size() > 50000000ULL) throw std::runtime_error("FASTA N-run count exceeds 50M limit");
         bits.bind_owned();
+        build_fast_tables();
     }
 
     inline bool has_n(uint64_t pos, uint64_t len) const {
+        if (len == 0) return false;
         if (pos + len > total_len) return true;
+        if (n_runs.empty()) return false;
+        if (!n_mb_bits.empty()) {
+            uint64_t b0 = pos >> 20;
+            uint64_t b1 = (pos + len - 1ULL) >> 20;
+            if (b0 == b1) {
+                if (__builtin_expect(((n_mb_bits[b0 >> 6] >> (b0 & 63ULL)) & 1ULL) == 0, 1)) return false;
+            } else {
+                bool any = false;
+                for (uint64_t b = b0; b <= b1; ++b) {
+                    if ((n_mb_bits[b >> 6] >> (b & 63ULL)) & 1ULL) { any = true; break; }
+                }
+                if (!any) return false;
+            }
+        }
         auto it = std::upper_bound(n_runs.begin(), n_runs.end(), pos,
             [](uint64_t p, const std::pair<uint64_t, uint64_t>& iv) { return p < iv.second; });
         return (it != n_runs.end() && it->first < pos + len);
@@ -245,14 +814,128 @@ struct PackedGenome {
 
     inline bool is_n_pos(uint64_t pos) const {
         if (pos >= total_len) return true;
+        if (n_runs.empty()) return false;
+        if (!n_mb_bits.empty()) {
+            uint64_t b = pos >> 20;
+            if (__builtin_expect(((n_mb_bits[b >> 6] >> (b & 63ULL)) & 1ULL) == 0, 1)) return false;
+        }
         auto it = std::upper_bound(n_runs.begin(), n_runs.end(), pos,
             [](uint64_t p, const std::pair<uint64_t, uint64_t>& iv) { return p < iv.second; });
         return (it != n_runs.end() && pos >= it->first);
     }
 
+    inline uint8_t get_base_unchecked(uint64_t pos) const {
+        return static_cast<uint8_t>((bits[pos >> 5] >> ((pos & 31ULL) << 1)) & 3ULL);
+    }
+
     inline uint8_t get_base_fast(uint64_t pos) const {
         if (pos >= total_len) return 4;
         return static_cast<uint8_t>((bits[pos >> 5] >> ((pos & 31ULL) << 1)) & 3ULL);
+    }
+
+    // Return up to 32 consecutive 2-bit bases starting at pos in LSB-first order (base pos at bits 0..1).
+    inline uint64_t get_word32_lsb(uint64_t pos) const {
+        uint64_t w = pos >> 5;
+        uint32_t off = static_cast<uint32_t>(pos & 31ULL);
+        uint64_t raw = bits[w] >> (off << 1);
+        if (off != 0 && w + 1 < bits.size()) {
+            raw |= bits[w + 1] << ((32U - off) << 1);
+        }
+        return raw;
+    }
+
+    // Unpack len bases starting at pos (must satisfy pos + len <= total_len) into dst.
+    inline void extract_bases_fast(uint64_t pos, uint32_t len, uint8_t* dst) const {
+        uint32_t i = 0;
+        while (i < len) {
+            uint64_t w = get_word32_lsb(pos + i);
+            uint32_t chunk = std::min<uint32_t>(32U, len - i);
+            for (uint32_t j = 0; j < chunk; ++j) {
+                dst[i + j] = static_cast<uint8_t>(w & 3ULL);
+                w >>= 2;
+            }
+            i += chunk;
+        }
+    }
+
+    static inline uint64_t swar_eq_base(uint64_t word, uint64_t rep) {
+        uint64_t x = word ^ rep;
+        return ~(x | (x >> 1)) & 0x5555555555555555ULL;
+    }
+
+    // Exact SWAR scan for 6-mer (b0..b5 in LSB-first order) at p in [lo, hi) (requires hi + 5 <= total_len).
+    template <typename Fn>
+    inline void scan_kmer6_lsb_fwd(uint64_t lo, uint64_t hi, const uint8_t b[6], Fn&& fn) const {
+        if (lo >= hi) return;
+#if VERNIER_HAS_X86_SIMD
+        if (cpu_has_avx2() && hi - lo >= 256) {
+            scan_kmer6_lsb_fwd_avx2(bits.ptr, bits.size(), lo, hi, b, fn);
+            return;
+        }
+#endif
+        constexpr uint64_t REP = 0x5555555555555555ULL;
+        const uint64_t r0 = uint64_t(b[0]) * REP, r1 = uint64_t(b[1]) * REP, r2 = uint64_t(b[2]) * REP;
+        const uint64_t r3 = uint64_t(b[3]) * REP, r4 = uint64_t(b[4]) * REP, r5 = uint64_t(b[5]) * REP;
+        uint64_t w_lo = lo >> 5;
+        uint64_t w_hi = (hi - 1) >> 5;
+        const uint64_t nb = bits.size();
+        for (uint64_t wi = w_lo; wi <= w_hi; ++wi) {
+            uint64_t w0 = bits[wi];
+            uint64_t w1 = (wi + 1 < nb) ? bits[wi + 1] : 0ULL;
+            uint64_t m = swar_eq_base(w0, r0)
+                       & swar_eq_base((w0 >> 2) | (w1 << 62), r1)
+                       & swar_eq_base((w0 >> 4) | (w1 << 60), r2)
+                       & swar_eq_base((w0 >> 6) | (w1 << 58), r3)
+                       & swar_eq_base((w0 >> 8) | (w1 << 56), r4)
+                       & swar_eq_base((w0 >> 10) | (w1 << 54), r5);
+            if (__builtin_expect(m != 0, 0)) {
+                uint64_t base_p = wi << 5;
+                while (m) {
+                    uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(m)) >> 1;
+                    uint64_t p = base_p + lane;
+                    if (p >= lo && p < hi) fn(p);
+                    m &= m - 1;
+                }
+            }
+        }
+    }
+
+    // Exact SWAR scan in descending order for 6-mer (b0..b5 in LSB-first order) at p in [lo, hi).
+    template <typename Fn>
+    inline void scan_kmer6_lsb_rev(uint64_t lo, uint64_t hi, const uint8_t b[6], Fn&& fn) const {
+        if (lo >= hi) return;
+#if VERNIER_HAS_X86_SIMD
+        if (cpu_has_avx2() && hi - lo >= 256) {
+            scan_kmer6_lsb_rev_avx2(bits.ptr, bits.size(), lo, hi, b, fn);
+            return;
+        }
+#endif
+        constexpr uint64_t REP = 0x5555555555555555ULL;
+        const uint64_t r0 = uint64_t(b[0]) * REP, r1 = uint64_t(b[1]) * REP, r2 = uint64_t(b[2]) * REP;
+        const uint64_t r3 = uint64_t(b[3]) * REP, r4 = uint64_t(b[4]) * REP, r5 = uint64_t(b[5]) * REP;
+        uint64_t w_lo = lo >> 5;
+        uint64_t w_hi = (hi - 1) >> 5;
+        const uint64_t nb = bits.size();
+        for (uint64_t wi = w_hi; ; --wi) {
+            uint64_t w0 = bits[wi];
+            uint64_t w1 = (wi + 1 < nb) ? bits[wi + 1] : 0ULL;
+            uint64_t m = swar_eq_base(w0, r0)
+                       & swar_eq_base((w0 >> 2) | (w1 << 62), r1)
+                       & swar_eq_base((w0 >> 4) | (w1 << 60), r2)
+                       & swar_eq_base((w0 >> 6) | (w1 << 58), r3)
+                       & swar_eq_base((w0 >> 8) | (w1 << 56), r4)
+                       & swar_eq_base((w0 >> 10) | (w1 << 54), r5);
+            if (__builtin_expect(m != 0, 0)) {
+                uint64_t base_p = wi << 5;
+                while (m) {
+                    uint32_t lane = static_cast<uint32_t>(63 - __builtin_clzll(m)) >> 1;
+                    uint64_t p = base_p + lane;
+                    if (p >= lo && p < hi) fn(p);
+                    m ^= (1ULL << (lane << 1));
+                }
+            }
+            if (wi == w_lo) break;
+        }
     }
 
     inline uint8_t get_base_safe(uint64_t pos) const {
@@ -275,6 +958,18 @@ struct PackedGenome {
     }
 
     inline uint32_t global_to_chrom(uint64_t gpos, uint64_t& local_pos) const {
+        const size_t nc = chrom_ends.size();
+        if (__builtin_expect(nc == chroms.size() && nc > 0, 1)) {
+            const uint64_t* ce = chrom_ends.data();
+            size_t lo = 0, hi = nc - 1;
+            while (lo < hi) {
+                size_t mid = (lo + hi) >> 1;
+                if (ce[mid] <= gpos) lo = mid + 1;
+                else hi = mid;
+            }
+            local_pos = gpos - chroms[lo].offset;
+            return static_cast<uint32_t>(lo);
+        }
         size_t lo = 0, hi = chroms.size();
         while (lo + 1 < hi) {
             size_t mid = (lo + hi) >> 1;
@@ -381,9 +1076,14 @@ struct GTFModel {
     }
 
     double mean_annot_pwm_bits = 18.0;
+    double max_pwm_bits = 40.0;
     double max_intron_per_base_logp = -10.0;
 
     void compute_mean_annot_junc_bits(const PackedGenome& genome) {
+        double mp = 0.0;
+        for (int i = 0; i < 9; ++i) mp += std::max({donor_pwm[i][0], donor_pwm[i][1], donor_pwm[i][2], donor_pwm[i][3]});
+        for (int i = 0; i < 23; ++i) mp += std::max({acc_pwm[i][0], acc_pwm[i][1], acc_pwm[i][2], acc_pwm[i][3]});
+        max_pwm_bits = mp + 1e-6;
         double sum_jb = 0.0, sum_pwm = 0.0; size_t n_jb = 0;
         for (const auto& e : edges) {
             if (e.acceptor <= e.donor + 20 || e.donor < 25 || e.acceptor + 25 >= genome.total_len) continue;
@@ -647,10 +1347,61 @@ struct GTFModel {
         return false;
     }
 
+    inline bool is_annotated_in_range(uint64_t d, uint64_t a, uint32_t ki0, uint32_t ki1) const {
+        for (uint32_t ki = ki0; ki < ki1; ++ki) {
+            uint64_t dk = donor_keys[ki];
+            if (dk > d) break;
+            if (dk == d) {
+                for (uint32_t ei = donor_off[ki]; ei < donor_off[ki + 1]; ++ei)
+                    if (donor_acc[ei] == a) return true;
+                return false;
+            }
+        }
+        return false;
+    }
+
     // Unified GTF-calibrated per-base Bayesian splice junction log-odds (scan-window invariant):
     //   - Annotated edge (is_annot=true): log2_rho_annot_odds - log2(deg) + clamp(0.5 * (PWM_req - mu_PWM), -4.0, 0.5).
     //   - De-novo edge (is_annot=false): log2(rho_novel) + 0.5 * PWM_req + (intron_logp[lb] - lb) - log2(n_shifts)
     //     where intron_logp[lb] - lb is the true per-base intron-length log-density (independent of scan_win).
+    inline double score_junction_logss(
+        const PackedGenome& genome, uint64_t d, uint64_t a,
+        int8_t& best_strand,
+        double log2_ss,
+        bool is_annot = false,
+        int8_t req_strand = 0,
+        double log2_rho_annot_odds = -1.0,
+        double log2_rho_novel = -2.0
+    ) const {
+        if (a <= d + 20 || d < 25 || a + 25 >= genome.total_len) return -1e9;
+        uint64_t ilen = a - d;
+        int lb = std::min(25, floor_log2_u64(ilen));
+        // d - 3..d + 19 is 23 bases; a - 20..a + 2 is 23 bases (both fit in one 32-base word!)
+        const uint64_t wd = genome.get_word32_lsb(d - 3);
+        const uint64_t wa = genome.get_word32_lsb(a - 20);
+        double sp = 0.0, sm = 0.0;
+        if (req_strand >= 0) {
+            uint64_t t = wd;
+            for (int i = 0; i < 9; ++i) { sp += donor_pwm[i][t & 3ULL]; t >>= 2; }
+            t = wa;
+            for (int i = 0; i < 23; ++i) { sp += acc_pwm[i][t & 3ULL]; t >>= 2; }
+        }
+        if (req_strand <= 0) {
+            for (int i = 0; i < 9; ++i) sm += donor_pwm[i][3U - static_cast<uint32_t>((wa >> ((22 - i) << 1)) & 3ULL)];
+            for (int i = 0; i < 23; ++i) sm += acc_pwm[i][3U - static_cast<uint32_t>((wd >> ((22 - i) << 1)) & 3ULL)];
+        }
+        double raw = 0.0;
+        if (req_strand == 1) { raw = sp; best_strand = 1; }
+        else if (req_strand == -1) { raw = sm; best_strand = -1; }
+        else { raw = (sp >= sm) ? sp : sm; best_strand = (sp >= sm) ? 1 : -1; }
+        if (is_annot) {
+            double delta = raw - mean_annot_pwm_bits;
+            return log2_rho_annot_odds - log2_ss + std::clamp(0.5 * delta, -4.0, 0.5);
+        }
+        double per_base_logp = intron_logp[lb] - double(lb);
+        return log2_rho_novel + 0.5 * raw + per_base_logp - log2_ss;
+    }
+
     inline double score_junction(
         const PackedGenome& genome, uint64_t d, uint64_t a,
         int8_t& best_strand,
@@ -660,28 +1411,8 @@ struct GTFModel {
         double log2_rho_annot_odds = -1.0,
         double log2_rho_novel = -2.0
     ) const {
-        if (a <= d + 20 || d < 25 || a + 25 >= genome.total_len) return -1e9;
-        uint64_t ilen = a - d;
-        int lb = std::min(25, std::max(0, static_cast<int>(std::floor(std::log2(double(ilen))))));
-        double sp = 0.0, sm = 0.0;
-        if (req_strand >= 0) {
-            for (int i = 0; i < 9; ++i) sp += donor_pwm[i][genome.get_base_fast(d - 3 + i)];
-            for (int i = 0; i < 23; ++i) sp += acc_pwm[i][genome.get_base_fast(a - 20 + i)];
-        }
-        if (req_strand <= 0) {
-            for (int i = 0; i < 9; ++i) sm += donor_pwm[i][3 - genome.get_base_fast(a + 2 - i)];
-            for (int i = 0; i < 23; ++i) sm += acc_pwm[i][3 - genome.get_base_fast(d + 19 - i)];
-        }
-        double raw = 0.0;
-        if (req_strand == 1) { raw = sp; best_strand = 1; }
-        else if (req_strand == -1) { raw = sm; best_strand = -1; }
-        else { raw = (sp >= sm) ? sp : sm; best_strand = (sp >= sm) ? 1 : -1; }
-        if (is_annot) {
-            double delta = raw - mean_annot_pwm_bits;
-            return log2_rho_annot_odds - std::log2(std::max(1.0, search_space)) + std::clamp(0.5 * delta, -4.0, 0.5);
-        }
-        double per_base_logp = intron_logp[lb] - double(lb);
-        return log2_rho_novel + 0.5 * raw + per_base_logp - std::log2(std::max(1.0, search_space));
+        double log2_ss = (search_space <= 1.0) ? 0.0 : std::log2(search_space);
+        return score_junction_logss(genome, d, a, best_strand, log2_ss, is_annot, req_strand, log2_rho_annot_odds, log2_rho_novel);
     }
 
     void annotate_alignment(
@@ -1745,6 +2476,7 @@ public:
             l2_off[l2_off.size() - 1] > l2_vals.size()) {
             unmap_backing(); throw std::runtime_error("Corrupt VERNIER index CSR terminal offset");
         }
+        genome.build_fast_tables();
         gtf.compute_mean_annot_junc_bits(genome);
         if (!is_ver4) { build_junction_syncmers(); }
     }
@@ -1777,6 +2509,108 @@ public:
 
     struct SeedHit { uint32_t qp; uint64_t km; uint32_t po; uint32_t cnt; };
 
+    void lookup_syncmer_batch(
+        const std::vector<std::pair<uint32_t, uint64_t>>& syncs,
+        std::vector<SeedHit>& hits
+    ) const {
+        hits.clear();
+        const size_t ns = syncs.size();
+        if (ns == 0) return;
+        constexpr size_t PIPE = 64;
+        struct Stage { uint32_t qp; uint64_t km; uint32_t lo; uint32_t hi; uint8_t fp; };
+        struct Cand { uint32_t qp; uint64_t km; uint32_t po; uint32_t cnt; uint32_t si; };
+        Stage st[PIPE];
+        Cand cands[PIPE * 2];
+        for (size_t base = 0; base < ns; base += PIPE) {
+            const size_t cnt_b = std::min(PIPE, ns - base);
+            for (size_t i = 0; i < cnt_b; ++i) {
+                uint64_t km = syncs[base + i].second;
+                uint64_t h = mix64(km);
+                uint32_t bkt = static_cast<uint32_t>(h) & bkt_mask;
+                st[i] = {syncs[base + i].first, km, bkt, 0U, static_cast<uint8_t>(h >> 56)};
+                __builtin_prefetch(&bucket_start.ptr[bkt], 0, 1);
+            }
+            for (size_t i = 0; i < cnt_b; ++i) {
+                uint32_t bkt = st[i].lo;
+                uint32_t lo = bucket_start.ptr[bkt], hi = bucket_start.ptr[bkt + 1];
+                st[i].lo = lo; st[i].hi = hi;
+                if (lo < hi) __builtin_prefetch(&fp_arr.ptr[lo], 0, 1);
+            }
+            size_t nc = 0;
+            for (size_t i = 0; i < cnt_b; ++i) {
+                uint32_t lo = st[i].lo, hi = st[i].hi;
+                uint8_t fp = st[i].fp;
+                for (uint32_t j = lo; j < hi; ++j) {
+                    if (fp_arr.ptr[j] == fp) {
+                        __builtin_prefetch(&post_off.ptr[j], 0, 1);
+                        if (nc < PIPE * 2) cands[nc++] = {st[i].qp, st[i].km, j, 0U, static_cast<uint32_t>(i)};
+                        else {
+                            uint32_t po = post_off.ptr[j];
+                            if (genome.get_kmer(get_posting(po), k) == st[i].km) {
+                                hits.push_back({st[i].qp, st[i].km, po, post_off.ptr[j + 1] - po});
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t c = 0; c < nc; ++c) {
+                uint32_t j = cands[c].po;
+                uint32_t po = post_off.ptr[j];
+                cands[c].po = po;
+                cands[c].cnt = post_off.ptr[j + 1] - po;
+                if (use_64bit_pos) __builtin_prefetch(&postings64.ptr[po], 0, 1);
+                else __builtin_prefetch(&postings32.ptr[po], 0, 1);
+            }
+            for (size_t c = 0; c < nc; ++c) {
+                uint64_t rp = get_posting(cands[c].po);
+                __builtin_prefetch(&genome.bits.ptr[rp >> 5], 0, 1);
+            }
+            uint64_t found_mask = 0;
+            for (size_t c = 0; c < nc; ++c) {
+                uint64_t bit = 1ULL << cands[c].si;
+                if (found_mask & bit) continue;
+                if (genome.get_kmer(get_posting(cands[c].po), k) == cands[c].km) {
+                    hits.push_back({cands[c].qp, cands[c].km, cands[c].po, cands[c].cnt});
+                    found_mask |= bit;
+                }
+            }
+        }
+    }
+
+    void extract_and_lookup_both_strands(
+        const std::string& seq, const std::string& rc_seq,
+        std::vector<uint8_t> qbuf[2],
+        std::vector<std::pair<uint32_t, uint64_t>> syncs[2],
+        std::vector<SeedHit> hits[2]
+    ) const {
+        const uint32_t L = static_cast<uint32_t>(seq.size());
+        for (int d = 0; d < 2; ++d) {
+            const std::string& q = (d == 0) ? seq : rc_seq;
+            qbuf[d].resize(L);
+            for (uint32_t i = 0; i < L; ++i) qbuf[d][i] = base2bit(q[i]);
+            extract_syncmers(qbuf[d].data(), L, syncs[d]);
+        }
+        const size_t n0 = syncs[0].size(), n1 = syncs[1].size();
+        if (n0 + n1 == 0) { hits[0].clear(); hits[1].clear(); return; }
+        if (n0 + n1 > 64) {
+            lookup_syncmer_batch(syncs[0], hits[0]);
+            lookup_syncmer_batch(syncs[1], hits[1]);
+            return;
+        }
+        // Combined 2-strand pipelined lookup (doubles DRAM MSHR saturation on short reads!)
+        thread_local std::vector<std::pair<uint32_t, uint64_t>> comb;
+        comb.clear();
+        for (const auto& kv : syncs[0]) comb.push_back({kv.first << 1, kv.second});
+        for (const auto& kv : syncs[1]) comb.push_back({(kv.first << 1) | 1U, kv.second});
+        thread_local std::vector<SeedHit> chits;
+        lookup_syncmer_batch(comb, chits);
+        hits[0].clear(); hits[1].clear();
+        for (const auto& h : chits) {
+            hits[h.qp & 1U].push_back({h.qp >> 1, h.km, h.po, h.cnt});
+        }
+    }
+
     void extract_and_lookup_syncmers(
         const std::string& q,
         std::vector<uint8_t>& qbuf,
@@ -1788,13 +2622,68 @@ public:
         for (uint32_t i = 0; i < L; ++i) qbuf[i] = base2bit(q[i]);
         extract_syncmers(qbuf.data(), L, syncs);
         hits.clear();
-        for (size_t i = 0; i < syncs.size(); ++i) {
-            if (i + 2 < syncs.size()) {
-                uint32_t nb = static_cast<uint32_t>(mix64(syncs[i + 2].second)) & bkt_mask;
-                __builtin_prefetch(&bucket_start.ptr[nb], 0, 1);
+        const size_t ns = syncs.size();
+        if (ns == 0) return;
+        // 4-stage software-pipelined lookup to hide dependent DRAM latency across syncmers
+        constexpr size_t PIPE = 64;
+        struct Stage { uint32_t qp; uint64_t km; uint32_t lo; uint32_t hi; uint8_t fp; };
+        struct Cand { uint32_t qp; uint64_t km; uint32_t po; uint32_t cnt; uint32_t si; };
+        Stage st[PIPE];
+        Cand cands[PIPE * 2];
+        for (size_t base = 0; base < ns; base += PIPE) {
+            const size_t cnt_b = std::min(PIPE, ns - base);
+            for (size_t i = 0; i < cnt_b; ++i) {
+                uint64_t km = syncs[base + i].second;
+                uint64_t h = mix64(km);
+                uint32_t bkt = static_cast<uint32_t>(h) & bkt_mask;
+                st[i] = {syncs[base + i].first, km, bkt, 0U, static_cast<uint8_t>(h >> 56)};
+                __builtin_prefetch(&bucket_start.ptr[bkt], 0, 1);
             }
-            uint32_t po = 0, cnt = 0;
-            if (lookup(syncs[i].second, po, cnt)) hits.push_back({syncs[i].first, syncs[i].second, po, cnt});
+            for (size_t i = 0; i < cnt_b; ++i) {
+                uint32_t bkt = st[i].lo;
+                uint32_t lo = bucket_start.ptr[bkt], hi = bucket_start.ptr[bkt + 1];
+                st[i].lo = lo; st[i].hi = hi;
+                if (lo < hi) __builtin_prefetch(&fp_arr.ptr[lo], 0, 1);
+            }
+            size_t nc = 0;
+            for (size_t i = 0; i < cnt_b; ++i) {
+                uint32_t lo = st[i].lo, hi = st[i].hi;
+                uint8_t fp = st[i].fp;
+                for (uint32_t j = lo; j < hi; ++j) {
+                    if (fp_arr.ptr[j] == fp) {
+                        __builtin_prefetch(&post_off.ptr[j], 0, 1);
+                        if (nc < PIPE * 2) cands[nc++] = {st[i].qp, st[i].km, j, 0U, static_cast<uint32_t>(i)};
+                        else {
+                            uint32_t po = post_off.ptr[j];
+                            if (genome.get_kmer(get_posting(po), k) == st[i].km) {
+                                hits.push_back({st[i].qp, st[i].km, po, post_off.ptr[j + 1] - po});
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t c = 0; c < nc; ++c) {
+                uint32_t j = cands[c].po;
+                uint32_t po = post_off.ptr[j];
+                cands[c].po = po;
+                cands[c].cnt = post_off.ptr[j + 1] - po;
+                if (use_64bit_pos) __builtin_prefetch(&postings64.ptr[po], 0, 1);
+                else __builtin_prefetch(&postings32.ptr[po], 0, 1);
+            }
+            for (size_t c = 0; c < nc; ++c) {
+                uint64_t rp = get_posting(cands[c].po);
+                __builtin_prefetch(&genome.bits.ptr[rp >> 5], 0, 1);
+            }
+            uint64_t found_mask = 0;
+            for (size_t c = 0; c < nc; ++c) {
+                uint64_t bit = 1ULL << cands[c].si;
+                if (found_mask & bit) continue;
+                if (genome.get_kmer(get_posting(cands[c].po), k) == cands[c].km) {
+                    hits.push_back({cands[c].qp, cands[c].km, cands[c].po, cands[c].cnt});
+                    found_mask |= bit;
+                }
+            }
         }
     }
 
@@ -1808,6 +2697,11 @@ public:
         out.clear();
         if (L < uint32_t(k)) return;
         const double log2G = std::log2(double(genome.total_len));
+        static const std::array<double, 256> log2_c = []() {
+            std::array<double, 256> a{};
+            for (size_t i = 1; i < 256; ++i) a[i] = std::log2(double(i));
+            return a;
+        }();
 
         auto probe_interval_dense = [&](uint32_t a, uint32_t b) {
             if (b < a + uint32_t(k)) return;
@@ -1846,6 +2740,10 @@ public:
         const size_t max_junc_anc = std::max<size_t>(256ULL, size_t(L) * 4ULL);
         size_t n_junc_anc = 0;
         if (junc_bkt.size() >= 2) {
+            for (size_t si = 0; si < syncs.size(); ++si) {
+                uint32_t jb = static_cast<uint32_t>(mix64(syncs[si].second)) & junc_bkt_mask;
+                __builtin_prefetch(&junc_bkt.ptr[jb], 0, 1);
+            }
             for (const auto& [qp, km] : syncs) {
                 if (n_junc_anc + 2 > max_junc_anc) break;
                 auto [j0, j1] = lookup_junc(km);
@@ -1874,12 +2772,31 @@ public:
         // 2. Emit genomic syncmer anchors with their own budget independent of junction anchors.
         const size_t max_gen_anc = std::max<size_t>(512ULL, size_t(L) * 8ULL);
         size_t n_gen_anc = 0;
+        struct ExtAnc { int64_t diag; uint32_t qs, qe; };
+        constexpr size_t MAX_EXT_CACHE = 32;
+        ExtAnc ext_cache[MAX_EXT_CACHE];
+        size_t n_ext_cache = 0;
+        const uint8_t* qp_ptr = qbuf.data();
         for (const auto& h : hits) {
             if (n_gen_anc >= max_gen_anc) break;
             if (h.cnt <= B_CACHE) {
-                float w = static_cast<float>(std::max(0.5, log2G - std::log2(double(h.cnt))));
+                float w = static_cast<float>(std::max(0.5, log2G - (h.cnt < 256 ? log2_c[h.cnt] : std::log2(double(h.cnt)))));
+                for (uint32_t j = 0; j < h.cnt; ++j) {
+                    uint64_t prp = get_posting(h.po + j);
+                    __builtin_prefetch(&genome.bits.ptr[prp >> 5], 0, 1);
+                }
                 for (uint32_t j = 0; j < h.cnt; ++j) {
                     uint64_t rp = get_posting(h.po + j);
+                    int64_t diag = int64_t(rp) - int64_t(h.qp);
+                    // hits is sorted by ascending cnt (descending weight), so an already-extended
+                    // maximal exact anchor on the same diagonal strictly dominates this seed.
+                    bool dup = false;
+                    for (size_t ei = 0; ei < n_ext_cache; ++ei) {
+                        if (ext_cache[ei].diag == diag && h.qp >= ext_cache[ei].qs && h.qp + uint32_t(k) <= ext_cache[ei].qe) {
+                            dup = true; break;
+                        }
+                    }
+                    if (dup) { n_gen_anc++; continue; }
                     uint64_t loc_tmp = 0;
                     uint32_t cid_s = genome.global_to_chrom(rp, loc_tmp);
                     uint64_t c_lo = genome.chroms[cid_s].offset;
@@ -1889,26 +2806,38 @@ public:
                     uint64_t w_lo = (rs > c_lo + qs) ? (rs - qs) : c_lo;
                     uint64_t w_hi = std::min(c_hi, rs + (L - qs));
                     if (!genome.has_n(w_lo, w_hi - w_lo)) {
-                        while (qs > 0 && rs > c_lo && qbuf[qs - 1] < 4 && qbuf[qs - 1] == genome.get_base_fast(rs - 1)) { qs--; rs--; len++; }
-                        while (qs + len < L && rs + len < c_hi && qbuf[qs + len] < 4 && qbuf[qs + len] == genome.get_base_fast(rs + len)) { len++; }
+                        while (qs > 0 && rs > c_lo && qp_ptr[qs - 1] < 4 && qp_ptr[qs - 1] == genome.get_base_unchecked(rs - 1)) { qs--; rs--; len++; }
+                        while (qs + len < L && rs + len < c_hi && qp_ptr[qs + len] < 4 && qp_ptr[qs + len] == genome.get_base_unchecked(rs + len)) { len++; }
                     } else {
-                        while (qs > 0 && rs > c_lo && qbuf[qs - 1] < 4 && qbuf[qs - 1] == genome.get_base_safe(rs - 1)) { qs--; rs--; len++; }
-                        while (qs + len < L && rs + len < c_hi && qbuf[qs + len] < 4 && qbuf[qs + len] == genome.get_base_safe(rs + len)) { len++; }
+                        while (qs > 0 && rs > c_lo && qp_ptr[qs - 1] < 4 && qp_ptr[qs - 1] == genome.get_base_safe(rs - 1)) { qs--; rs--; len++; }
+                        while (qs + len < L && rs + len < c_hi && qp_ptr[qs + len] < 4 && qp_ptr[qs + len] == genome.get_base_safe(rs + len)) { len++; }
+                    }
+                    if (n_ext_cache < MAX_EXT_CACHE && len > uint32_t(k)) {
+                        ext_cache[n_ext_cache++] = {diag, qs, qs + len};
                     }
                     out.push_back({qs, rs, uint16_t(std::min<uint32_t>(len, 65000)), w});
                     n_gen_anc++;
                 }
             } else if (h.cnt <= 128) {
-                float w = static_cast<float>(std::max(0.5, log2G - std::log2(double(h.cnt))));
+                float w = static_cast<float>(std::max(0.5, log2G - log2_c[h.cnt]));
                 uint32_t lim = std::min<uint32_t>(h.cnt, static_cast<uint32_t>(max_gen_anc - n_gen_anc));
-                for (uint32_t j = 0; j < lim; ++j) {
-                    out.push_back({h.qp, get_posting(h.po + j), uint16_t(k), w});
-                    n_gen_anc++;
+                size_t old_sz = out.size();
+                out.resize(old_sz + lim);
+                Anchor* dst = out.data() + old_sz;
+                const uint32_t qp = h.qp;
+                const uint16_t kl = static_cast<uint16_t>(k);
+                if (!use_64bit_pos) {
+                    const uint32_t* pp = postings32.ptr + h.po;
+                    for (uint32_t j = 0; j < lim; ++j) dst[j] = {qp, uint64_t(pp[j]), kl, w};
+                } else {
+                    const uint64_t* pp = postings64.ptr + h.po;
+                    for (uint32_t j = 0; j < lim; ++j) dst[j] = {qp, pp[j], kl, w};
                 }
+                n_gen_anc += lim;
             }
         }
         // 3. Emit L2 paired-syncmer anchors when genomic/junction anchors are scarce (dedicated budget).
-        if (out.size() < 8 && syncs.size() >= 2) {
+        if (n_junc_anc + n_gen_anc < 8 && syncs.size() >= 2) {
             constexpr size_t max_l2_anc = 128ULL;
             size_t n_l2_anc = 0;
             for (size_t i = 0; i + 1 < syncs.size() && n_l2_anc < max_l2_anc; ++i) {
@@ -1942,96 +2871,287 @@ struct Chain {
     std::vector<Anchor> anchors;
 };
 
-static inline std::vector<Chain> chain_anchors(
+struct ChainArena {
+    struct Ref { double score; uint32_t off; uint32_t len; int dir; };
+    std::vector<Anchor> pool;
+    std::vector<Ref> refs;
+    void clear() { pool.clear(); refs.clear(); }
+};
+
+static inline double chain_anchors_arena(
     std::vector<Anchor>& anchors,
     const GTFModel& gtf,
     const PackedGenome& genome,
-    int max_chains = 12
+    ChainArena& arena,
+    int dir = 0,
+    int max_chains = 12,
+    double min_keep_score = -1e18
 ) {
-    if (anchors.empty()) return {};
-    std::sort(anchors.begin(), anchors.end(), [](const Anchor& a, const Anchor& b) {
-        if (a.rpos != b.rpos) return a.rpos < b.rpos;
-        if (a.qpos != b.qpos) return a.qpos < b.qpos;
-        return a.len > b.len;
-    });
-    thread_local std::vector<Anchor> clean;
-    clean.clear();
-    for (const auto& a : anchors) {
-        if (!clean.empty()) {
-            auto& p = clean.back();
+    if (anchors.empty()) return -1e9;
+    if (anchors.size() > 1 && anchors.size() <= 24) {
+        for (size_t i = 1; i < anchors.size(); ++i) {
+            Anchor key = anchors[i];
+            size_t j = i;
+            while (j > 0 && (key.rpos < anchors[j - 1].rpos ||
+                   (key.rpos == anchors[j - 1].rpos && (key.qpos < anchors[j - 1].qpos ||
+                   (key.qpos == anchors[j - 1].qpos && key.len > anchors[j - 1].len))))) {
+                anchors[j] = anchors[j - 1];
+                --j;
+            }
+            anchors[j] = key;
+        }
+    } else if (anchors.size() > 24) {
+        // Check if already sorted (e.g. bridge_local_gap_8mer emits in ascending rpos order)
+        bool already_sorted = true;
+        for (size_t i = 1; i < anchors.size(); ++i) {
+            const auto& a = anchors[i - 1]; const auto& b = anchors[i];
+            if (b.rpos < a.rpos || (b.rpos == a.rpos && (b.qpos < a.qpos || (b.qpos == a.qpos && b.len > a.len)))) {
+                already_sorted = false; break;
+            }
+        }
+        if (!already_sorted) {
+        bool compact_keys = (genome.total_len < (1ULL << 32));
+        if (compact_keys) {
+            for (const auto& a : anchors) if (a.qpos >= 65536U) { compact_keys = false; break; }
+        }
+        if (compact_keys) {
+            const size_t an = anchors.size();
+            thread_local std::vector<std::pair<uint64_t, uint32_t>> kv;
+            thread_local std::vector<Anchor> tmp_a;
+            kv.resize(an);
+            for (size_t i = 0; i < an; ++i) {
+                kv[i] = {(anchors[i].rpos << 32) | (uint64_t(anchors[i].qpos) << 16) | uint64_t(0xFFFFU - anchors[i].len), static_cast<uint32_t>(i)};
+            }
+            if (an >= 128) {
+                // 4-pass 256-bucket LSD radix sort on upper 32 bits (rpos), then fix rare equal-rpos ties
+                thread_local std::vector<std::pair<uint64_t, uint32_t>> kv_tmp;
+                kv_tmp.resize(an);
+                auto* src = kv.data(); auto* dst = kv_tmp.data();
+                for (int shift = 32; shift < 64; shift += 8) {
+                    uint32_t cnt[256]{};
+                    for (size_t i = 0; i < an; ++i) cnt[(src[i].first >> shift) & 0xFFU]++;
+                    uint32_t sum = 0;
+                    for (int b = 0; b < 256; ++b) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+                    for (size_t i = 0; i < an; ++i) dst[cnt[(src[i].first >> shift) & 0xFFU]++] = src[i];
+                    std::swap(src, dst);
+                }
+                for (size_t i = 1; i < an; ++i) {
+                    if (__builtin_expect(kv[i].first < kv[i - 1].first, 0)) {
+                        auto item = kv[i]; size_t j = i;
+                        while (j > 0 && item.first < kv[j - 1].first) { kv[j] = kv[j - 1]; --j; }
+                        kv[j] = item;
+                    }
+                }
+            } else {
+                std::sort(kv.begin(), kv.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
+            tmp_a.resize(an);
+            for (size_t i = 0; i < an; ++i) tmp_a[i] = anchors[kv[i].second];
+            anchors.swap(tmp_a);
+        } else {
+            std::sort(anchors.begin(), anchors.end(), [](const Anchor& a, const Anchor& b) {
+                if (a.rpos != b.rpos) return a.rpos < b.rpos;
+                if (a.qpos != b.qpos) return a.qpos < b.qpos;
+                return a.len > b.len;
+            });
+        }
+        }
+    }
+    // In-place merge of collinear overlapping/adjacent anchors + track best_single upper-bound anchor
+    size_t nw = 0;
+    double best_single = 0.0;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        const auto& a = anchors[i];
+        if (nw > 0) {
+            auto& p = anchors[nw - 1];
             if (int64_t(a.rpos) - int64_t(a.qpos) == int64_t(p.rpos) - int64_t(p.qpos) &&
                 a.qpos <= p.qpos + p.len + 2) {
                 uint32_t ne = std::max(p.qpos + p.len, a.qpos + a.len);
                 p.len = static_cast<uint16_t>(std::min<uint32_t>(65000, ne - p.qpos));
-                p.weight = std::max(p.weight, a.weight);
+                if (a.weight > p.weight) p.weight = a.weight;
                 continue;
             }
         }
-        clean.push_back(a);
+        anchors[nw++] = a;
     }
-    anchors.swap(clean);
-    const size_t n = anchors.size();
+    anchors.resize(nw);
+    const size_t n = nw;
+    const Anchor* ap = anchors.data();
+    thread_local std::vector<uint64_t> r_a;
+    thread_local std::vector<uint32_t> q_a, l_a;
+    thread_local std::vector<double> w_arr, self_arr;
+    r_a.resize(n); q_a.resize(n); l_a.resize(n); w_arr.resize(n); self_arr.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        r_a[i] = ap[i].rpos; q_a[i] = ap[i].qpos; l_a[i] = ap[i].len;
+        double wi = 1.0 + 0.12 * double(ap[i].weight);
+        double si = double(ap[i].len) * wi;
+        w_arr[i] = wi;
+        self_arr[i] = si;
+        if (si > best_single) best_single = si;
+    }
+    const double eff_min_keep = (max_chains == 1)
+        ? std::max(min_keep_score, best_single - 1e-9)
+        : std::max(min_keep_score, best_single * 0.80 - 1e-9);
+
     constexpr size_t max_look = 128ULL;
-    thread_local std::vector<uint32_t> anc_cid;
-    anc_cid.resize(n);
-    for (size_t i = 0; i < n; ++i) anc_cid[i] = genome.pos_to_chrom_idx(anchors[i].rpos);
     thread_local std::vector<double> dp;
     thread_local std::vector<int32_t> parent;
-    dp.assign(n, 0.0);
-    parent.assign(n, -1);
+    dp.resize(n);
+    parent.resize(n);
     const uint64_t max_intron = std::max<uint64_t>(500000ULL, gtf.p99_intron * 3ULL);
+    const size_t n_chroms = genome.chroms.size();
+    size_t cur_cid = 0;
+    uint64_t cur_c_lo = n_chroms ? genome.chroms[0].offset : 0;
+    uint64_t cur_c_end = n_chroms ? ((n_chroms > 1) ? genome.chroms[1].offset : ~0ULL) : ~0ULL;
+    double max_dp = -1e9;
+    size_t best_dp_i = 0;
 
-    for (size_t i = 0; i < n; ++i) {
-        double best = double(anchors[i].len) * (1.0 + 0.12 * anchors[i].weight);
-        int32_t best_p = -1;
-        size_t look = 0;
-        for (int64_t j = int64_t(i) - 1; j >= 0 && look < max_look; --j) {
-            if (anc_cid[j] != anc_cid[i]) break;
-            if (anchors[i].rpos > anchors[j].rpos + max_intron) break;
-            if (anchors[j].qpos >= anchors[i].qpos || anchors[j].rpos >= anchors[i].rpos) continue;
-            ++look;
-            int64_t dq = int64_t(anchors[i].qpos) - int64_t(anchors[j].qpos);
-            int64_t dr = int64_t(anchors[i].rpos) - int64_t(anchors[j].rpos);
-            int64_t gap_q = int64_t(anchors[i].qpos) - int64_t(anchors[j].qpos + anchors[j].len);
-            int64_t gap_r = int64_t(anchors[i].rpos) - int64_t(anchors[j].rpos + anchors[j].len);
-            if (gap_q > 4000) continue;
-            int64_t dd = dr - dq;
-            double gain = double(std::min<int64_t>(anchors[i].len, std::min(dq, dr))) * (1.0 + 0.12 * anchors[i].weight);
-            if (gain <= 0.0) continue;
-            double pen = 0.0;
-            if (std::abs(dd) <= 35) pen = 0.65 * std::abs(dd) + 0.04 * std::max<int64_t>(0, gap_q);
-            else if (dd > 35 && gap_r > 20 && gap_q >= -20) {
-                int lb = std::min(25, std::max(0, static_cast<int>(std::floor(std::log2(double(dd))))));
-                pen = (-gtf.intron_logp[lb] + 2.0) + 0.06 * std::max<int64_t>(0, gap_q);
-            } else pen = 2.5 * std::abs(dd) + 0.8 * std::max<int64_t>(0, gap_q);
-            double cand = dp[j] + gain - pen;
-            if (cand > best) { best = cand; best_p = static_cast<int32_t>(j); }
+    // Partition sorted anchors into max_intron-connected components on the same chromosome.
+    // Because pen >= 0 and gain <= len_i * w_i, a component with sum(self_arr) < eff_min_keep cannot beat eff_min_keep!
+    thread_local std::vector<uint32_t> order;
+    order.clear();
+    size_t cs = 0;
+    while (cs < n) {
+        const uint64_t r0 = ap[cs].rpos;
+        if (__builtin_expect(r0 >= cur_c_end, 0)) {
+            uint64_t tmp = 0;
+            cur_cid = genome.global_to_chrom(r0, tmp);
+            cur_c_lo = genome.chroms[cur_cid].offset;
+            cur_c_end = (cur_cid + 1 < n_chroms) ? genome.chroms[cur_cid + 1].offset : ~0ULL;
         }
-        dp[i] = best; parent[i] = best_p;
+        size_t ce = cs + 1;
+        double comp_sum = self_arr[cs];
+        double comp_max_w = w_arr[cs];
+        uint32_t comp_min_qs = q_a[cs], comp_max_qs = q_a[cs], comp_max_len = l_a[cs];
+        while (ce < n && r_a[ce] < cur_c_end && r_a[ce] <= r_a[ce - 1] + max_intron) {
+            comp_sum += self_arr[ce];
+            if (w_arr[ce] > comp_max_w) comp_max_w = w_arr[ce];
+            if (q_a[ce] < comp_min_qs) comp_min_qs = q_a[ce];
+            if (q_a[ce] > comp_max_qs) comp_max_qs = q_a[ce];
+            if (l_a[ce] > comp_max_len) comp_max_len = l_a[ce];
+            ++ce;
+        }
+        // Any chain a_0..a_m has sum gain <= (len_0 + q_m - q_0) * comp_max_w <= (comp_max_len + comp_max_qs - comp_min_qs) * comp_max_w.
+        double comp_ub = std::min(comp_sum, double(uint64_t(comp_max_len) + uint64_t(comp_max_qs - comp_min_qs)) * comp_max_w);
+        if (comp_ub < eff_min_keep) {
+            cs = ce;
+            continue;
+        }
+        if (ce == cs + 1) {
+            double sc = self_arr[cs];
+            dp[cs] = sc; parent[cs] = -1;
+            if (sc > max_dp) { max_dp = sc; best_dp_i = cs; }
+            if (max_chains > 1 && sc >= eff_min_keep) order.push_back(static_cast<uint32_t>(cs));
+            cs = ce;
+            continue;
+        }
+#if VERNIER_HAS_X86_SIMD
+        if (cpu_has_avx2_fma()) {
+            chain_dp_comp_avx2(cs, ce, cur_c_lo, max_intron, r_a.data(), q_a.data(), l_a.data(), w_arr.data(), self_arr.data(), gtf.intron_logp, dp.data(), parent.data());
+            for (size_t i = cs; i < ce; ++i) {
+                double best = dp[i];
+                if (best > max_dp) { max_dp = best; best_dp_i = i; }
+                if (max_chains > 1 && best >= eff_min_keep) order.push_back(static_cast<uint32_t>(i));
+            }
+            cs = ce;
+            continue;
+        }
+#endif
+        for (size_t i = cs; i < ce; ++i) {
+            const uint64_t r_i = ap[i].rpos;
+            const uint32_t q_i = ap[i].qpos;
+            const uint32_t len_i = ap[i].len;
+            const double w_i = w_arr[i];
+            const double max_gain = self_arr[i];
+            const uint64_t min_r = (r_i > max_intron && r_i - max_intron > cur_c_lo) ? (r_i - max_intron) : cur_c_lo;
+            double best = max_gain;
+            double thresh = 0.0;
+            int32_t best_p = -1;
+            size_t look = 0;
+            for (int64_t j = int64_t(i) - 1; j >= int64_t(cs) && look < max_look; --j) {
+                const uint64_t r_j = ap[j].rpos;
+                if (r_j < min_r) break;
+                const uint32_t q_j = ap[j].qpos;
+                if (q_j >= q_i || r_j >= r_i) continue;
+                ++look;
+                if (dp[j] <= thresh) continue;
+                const int64_t dq = int64_t(q_i) - int64_t(q_j);
+                const int64_t dr = int64_t(r_i) - int64_t(r_j);
+                const uint32_t len_j = ap[j].len;
+                const int64_t gap_q = dq - int64_t(len_j);
+                if (gap_q > 4000) continue;
+                const int64_t gap_r = dr - int64_t(len_j);
+                const int64_t dd = dr - dq;
+                const int64_t span = std::min<int64_t>(int64_t(len_i), std::min(dq, dr));
+                if (span <= 0) continue;
+                const double gain = double(span) * w_i;
+                double pen = 0.0;
+                if (dd >= -35 && dd <= 35) {
+                    pen = 0.65 * double(std::abs(dd)) + (gap_q > 0 ? 0.04 * double(gap_q) : 0.0);
+                } else if (dd > 35 && gap_r > 20 && gap_q >= -20) {
+                    int lb = std::min(25, floor_log2_u64(static_cast<uint64_t>(dd)));
+                    pen = (-gtf.intron_logp[lb] + 2.0) + (gap_q > 0 ? 0.06 * double(gap_q) : 0.0);
+                } else {
+                    pen = 2.5 * double(std::abs(dd)) + (gap_q > 0 ? 0.8 * double(gap_q) : 0.0);
+                }
+                const double cand = dp[j] + gain - pen;
+                if (cand > best) { best = cand; thresh = best - max_gain; best_p = static_cast<int32_t>(j); }
+            }
+            dp[i] = best; parent[i] = best_p;
+            if (best > max_dp) { max_dp = best; best_dp_i = i; }
+            if (max_chains > 1 && best >= eff_min_keep) order.push_back(static_cast<uint32_t>(i));
+        }
+        cs = ce;
+    }
+    if (max_dp < min_keep_score) return max_dp;
+
+    if (max_chains == 1) {
+        int32_t cur = static_cast<int32_t>(best_dp_i);
+        uint32_t clen = 0;
+        while (cur >= 0) { ++clen; cur = parent[cur]; }
+        uint32_t off = static_cast<uint32_t>(arena.pool.size());
+        arena.pool.resize(off + clen);
+        cur = static_cast<int32_t>(best_dp_i);
+        uint32_t pos = clen;
+        while (cur >= 0) { arena.pool[off + (--pos)] = ap[cur]; cur = parent[cur]; }
+        arena.refs.push_back({max_dp, off, clen, dir});
+        return max_dp;
     }
 
-    thread_local std::vector<size_t> order;
-    order.resize(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return dp[a] > dp[b]; });
+    const double final_cut = std::max(eff_min_keep, max_dp * 0.80 - 1e-9);
+    if (final_cut > eff_min_keep) {
+        order.erase(std::remove_if(order.begin(), order.end(), [&](uint32_t idx) { return dp[idx] < final_cut; }), order.end());
+    }
+    auto ord_cmp = [&](uint32_t a, uint32_t b) {
+        if (dp[a] != dp[b]) return dp[a] > dp[b];
+        return a < b;
+    };
+    const size_t k_part = static_cast<size_t>(max_chains) * 4ULL;
+    if (order.size() > k_part) std::partial_sort(order.begin(), order.begin() + k_part, order.end(), ord_cmp);
+    else std::sort(order.begin(), order.end(), ord_cmp);
     thread_local std::vector<uint8_t> used;
     used.assign(n, 0);
-    std::vector<Chain> out;
-    out.reserve(max_chains);
-    for (size_t idx : order) {
+    int added = 0;
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+        if (oi == k_part && order.size() > k_part) {
+            std::sort(order.begin() + k_part, order.end(), ord_cmp);
+        }
+        uint32_t idx = order[oi];
         if (used[idx]) continue;
-        std::vector<Anchor> ch;
         int32_t cur = static_cast<int32_t>(idx);
         bool ov = false;
-        while (cur >= 0) { if (used[cur]) { ov = true; break; } ch.push_back(anchors[cur]); cur = parent[cur]; }
-        if (ov || ch.empty()) continue;
+        uint32_t clen = 0;
+        while (cur >= 0) { if (used[cur]) { ov = true; break; } ++clen; cur = parent[cur]; }
+        if (ov || clen == 0) continue;
+        uint32_t off = static_cast<uint32_t>(arena.pool.size());
+        arena.pool.resize(off + clen);
         cur = static_cast<int32_t>(idx);
-        while (cur >= 0) { used[cur] = 1; cur = parent[cur]; }
-        std::reverse(ch.begin(), ch.end());
-        out.push_back({dp[idx], std::move(ch)});
-        if (static_cast<int>(out.size()) >= max_chains) break;
+        uint32_t pos = clen;
+        while (cur >= 0) { used[cur] = 1; arena.pool[off + (--pos)] = ap[cur]; cur = parent[cur]; }
+        arena.refs.push_back({dp[idx], off, clen, dir});
+        if (++added >= max_chains) break;
     }
-    return out;
+    return max_dp;
 }
 
 static inline double align_exon_block(
@@ -2077,40 +3197,7 @@ static inline double align_exon_block(
     }
     int diff = std::abs(rl - ql);
     int band = std::clamp(diff + std::max(14, ql / 8), 14, 160);
-    const double NEG = -1e15;
-    int W = 2 * band + 1;
-    thread_local std::vector<double> M, I, D;
-    thread_local std::vector<uint8_t> bt;
-    size_t sz = size_t(ql + 1) * size_t(W);
-    M.assign(sz, NEG); I.assign(sz, NEG); D.assign(sz, NEG); bt.assign(sz, 0);
-    auto idx = [&](int i, int j) -> int { int k = (j - i) + band; return (k >= 0 && k < W) ? (i * W + k) : -1; };
-    M[idx(0, 0)] = 0.0;
-    for (int j = 1; j <= std::min(rl, band); ++j) { D[idx(0, j)] = sm.gap_open + (j - 1) * sm.gap_ext; bt[idx(0, j)] = (j > 1) ? 8 : 0; }
-    for (int i = 1; i <= ql; ++i) {
-        int j_lo = std::max(0, i - band), j_hi = std::min(rl, i + band);
-        uint8_t qb = base2bit(q[q0 + i - 1]);
-        for (int j = j_lo; j <= j_hi; ++j) {
-            int cur = idx(i, j);
-            uint8_t flags = 0;
-            if (j == 0) { I[cur] = sm.gap_open + (i - 1) * sm.gap_ext; bt[cur] = (i > 1) ? 4 : 0; continue; }
-            int up = idx(i - 1, j);
-            if (up >= 0) { double fm = M[up] + sm.gap_open, fi = I[up] + sm.gap_ext; if (fi >= fm) { I[cur] = fi; flags |= 4; } else I[cur] = fm; }
-            int lf = idx(i, j - 1);
-            if (lf >= 0) { double fm = M[lf] + sm.gap_open, fd = D[lf] + sm.gap_ext; if (fd >= fm) { D[cur] = fd; flags |= 8; } else D[cur] = fm; }
-            int dg = idx(i - 1, j - 1);
-            if (dg >= 0) {
-                uint8_t rb = blk_has_n ? genome.get_base_safe(r0 + j - 1) : genome.get_base_fast(r0 + j - 1);
-                double sub = (qb < 4 && qb == rb) ? sm.match : sm.mismatch;
-                double pm = M[dg]; uint8_t mp = 0;
-                if (I[dg] > pm) { pm = I[dg]; mp = 1; }
-                if (D[dg] > pm) { pm = D[dg]; mp = 2; }
-                M[cur] = pm + sub; flags |= mp;
-            }
-            bt[cur] = flags;
-        }
-    }
-    int end_idx = idx(ql, rl);
-    if (end_idx < 0) {
+    if (std::abs(rl - ql) > band) {
         int m_len = std::min(ql, rl);
         if (m_len > 0) {
             if (!cigar_out.empty() && cigar_out.back().second == 'M') cigar_out.back().first += m_len;
@@ -2120,26 +3207,167 @@ static inline double align_exon_block(
         else if (rl > ql) cigar_out.push_back({rl - ql, 'D'});
         return -10.0 * ql;
     }
-    double best_sc = M[end_idx]; uint8_t state = 0;
-    if (I[end_idx] > best_sc) { best_sc = I[end_idx]; state = 1; }
-    if (D[end_idx] > best_sc) { best_sc = D[end_idx]; state = 2; }
+    // Pre-extract query & reference bases into flat buffers to avoid per-cell packed-genome lookups
+    uint8_t qb_stk[512], rb_stk[512];
+    thread_local std::vector<uint8_t> qb_vec, rb_vec;
+    uint8_t* qarr = (ql <= 512) ? qb_stk : (qb_vec.resize(ql), qb_vec.data());
+    uint8_t* rarr = (rl <= 512) ? rb_stk : (rb_vec.resize(rl), rb_vec.data());
+    for (int i = 0; i < ql; ++i) qarr[i] = base2bit(q[q0 + i]);
+    if (!blk_has_n) genome.extract_bases_fast(r0, static_cast<uint32_t>(rl), rarr);
+    else for (int j = 0; j < rl; ++j) rarr[j] = genome.get_base_safe(r0 + j);
+
+    const double NEG = -1e15;
+    const int W = 2 * band + 1;
+    const int WP = W + 2; // sentinel-padded at col 0 and col WP-1 (k = j - i + band -> col = k + 1)
+    thread_local std::vector<uint8_t> bt;
+    bt.resize(size_t(ql + 1) * size_t(W));
+    double best_sc = NEG; uint8_t state = 0;
+#if VERNIER_HAS_X86_SIMD
+    if (cpu_has_avx2_fma()) {
+        std::tie(best_sc, state) = exon_dp_bt_avx2(ql, rl, band, qarr, rarr, sm.gap_open, sm.gap_ext, sm.match, sm.mismatch, bt.data());
+    } else
+#endif
+    {
+    double dp_stk[6 * 323];
+    for (int t = 0; t < 6 * WP; ++t) dp_stk[t] = NEG;
+    double* Mp = dp_stk;
+    double* Ip = dp_stk + WP;
+    double* Dp = dp_stk + 2 * WP;
+    double* Mc = dp_stk + 3 * WP;
+    double* Ic = dp_stk + 4 * WP;
+    double* Dc = dp_stk + 5 * WP;
+    Mp[band + 1] = 0.0;
+    bt[band] = 0;
+    const int j0_hi = std::min(rl, band);
+    for (int j = 1; j <= j0_hi; ++j) {
+        Dp[j + band + 1] = sm.gap_open + (j - 1) * sm.gap_ext;
+        bt[j + band] = (j > 1) ? 8 : 0;
+    }
+    const double go = sm.gap_open, ge = sm.gap_ext, mm_m = sm.match, mm_x = sm.mismatch;
+    for (int i = 1; i <= ql; ++i) {
+        const int j_lo = std::max(0, i - band);
+        const int j_hi = std::min(rl, i + band);
+        const uint8_t qb = qarr[i - 1];
+        uint8_t* bt_row = bt.data() + size_t(i) * size_t(W);
+        // Set sentinel guards just outside active [j_lo, j_hi] range
+        const int k_lo = j_lo - i + band;
+        const int k_hi = j_hi - i + band;
+        Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = NEG;
+        Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
+        for (int j = j_lo; j <= j_hi; ++j) {
+            const int k = j - i + band;
+            const int c = k + 1;
+            if (j == 0) {
+                Mc[c] = Dc[c] = NEG;
+                Ic[c] = go + (i - 1) * ge;
+                bt_row[k] = (i > 1) ? 4 : 0;
+                continue;
+            }
+            uint8_t flags = 0;
+            double fm = Mp[c + 1] + go, fi = Ip[c + 1] + ge;
+            if (fi >= fm) { Ic[c] = fi; flags |= 4; } else Ic[c] = fm;
+            double dm = Mc[c - 1] + go, dd = Dc[c - 1] + ge;
+            if (dd >= dm) { Dc[c] = dd; flags |= 8; } else Dc[c] = dm;
+            double pm = Mp[c]; uint8_t mp = 0;
+            if (Ip[c] > pm) { pm = Ip[c]; mp = 1; }
+            if (Dp[c] > pm) { pm = Dp[c]; mp = 2; }
+            Mc[c] = pm + ((qb < 4 && qb == rarr[j - 1]) ? mm_m : mm_x);
+            bt_row[k] = static_cast<uint8_t>(flags | mp);
+        }
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+    }
+    const int end_k = (rl - ql) + band;
+    const int end_c = end_k + 1;
+    best_sc = Mp[end_c]; state = 0;
+    if (Ip[end_c] > best_sc) { best_sc = Ip[end_c]; state = 1; }
+    if (Dp[end_c] > best_sc) { best_sc = Dp[end_c]; state = 2; }
+    }
 
     thread_local std::vector<char> ops;
     ops.clear();
     int ci = ql, cj = rl;
     while (ci > 0 || cj > 0) {
-        int c = idx(ci, cj); uint8_t f = (c >= 0) ? bt[c] : 0;
+        int k = (cj - ci) + band;
+        uint8_t f = (k >= 0 && k < W) ? bt[size_t(ci) * size_t(W) + k] : 0;
         if (state == 0 && ci > 0 && cj > 0) { ops.push_back('M'); state = f & 3; ci--; cj--; }
         else if (state == 1 && ci > 0) { ops.push_back('I'); state = (f & 4) ? 1 : 0; ci--; }
         else if (cj > 0) { ops.push_back('D'); state = (f & 8) ? 2 : 0; cj--; }
         else break;
     }
-    std::reverse(ops.begin(), ops.end());
-    for (char op : ops) {
+    for (int oi = int(ops.size()) - 1; oi >= 0; --oi) {
+        char op = ops[oi];
         if (!cigar_out.empty() && cigar_out.back().second == op) cigar_out.back().first++;
         else cigar_out.push_back({1, op});
     }
     return best_sc;
+}
+
+static inline double align_exon_block_score(
+    const std::string& q, uint32_t q0, uint32_t q1,
+    const PackedGenome& genome, uint64_t r0, uint64_t r1,
+    const ScoringModel& sm
+) {
+    int ql = int(q1 - q0), rl = int(r1 - r0);
+    if (ql <= 0 || rl <= 0) return 0.0;
+    if (std::abs(rl - ql) > 160) {
+        int mn = std::min(ql, rl);
+        return double(mn) * sm.match * 0.5 - double(std::abs(rl - ql)) * std::abs(sm.gap_ext);
+    }
+    if (ql > 4096 || rl > 4096) {
+        uint32_t qm = q0 + uint32_t(ql / 2);
+        uint64_t rm = r0 + uint64_t((int64_t(rl) * int64_t(ql / 2)) / ql);
+        return align_exon_block_score(q, q0, qm, genome, r0, rm, sm) +
+               align_exon_block_score(q, qm, q1, genome, rm, r1, sm);
+    }
+    const bool blk_has_n = genome.has_n(r0, uint64_t(rl));
+    uint8_t qb_stk[512], rb_stk[512];
+    thread_local std::vector<uint8_t> qb_vec, rb_vec;
+    uint8_t* qarr = (ql <= 512) ? qb_stk : (qb_vec.resize(ql), qb_vec.data());
+    uint8_t* rarr = (rl <= 512) ? rb_stk : (rb_vec.resize(rl), rb_vec.data());
+    for (int i = 0; i < ql; ++i) qarr[i] = base2bit(q[q0 + i]);
+    if (!blk_has_n) genome.extract_bases_fast(r0, static_cast<uint32_t>(rl), rarr);
+    else for (int j = 0; j < rl; ++j) rarr[j] = genome.get_base_safe(r0 + j);
+    if (ql == rl) {
+        int mm = 0; double sc = 0.0;
+        for (int i = 0; i < ql; ++i) {
+            if (qarr[i] < 4 && qarr[i] == rarr[i]) sc += sm.match; else { sc += sm.mismatch; mm++; }
+        }
+        if (mm <= std::max(2, ql / 30)) return sc;
+    }
+    int diff = std::abs(rl - ql);
+    int band = std::clamp(diff + std::max(14, ql / 8), 14, 160);
+    if (diff > band) return -10.0 * ql;
+#if VERNIER_HAS_X86_SIMD
+    if (cpu_has_avx2_fma()) {
+        return exon_dp_score_avx2(ql, rl, band, qarr, rarr, sm.gap_open, sm.gap_ext, sm.match, sm.mismatch);
+    }
+#endif
+    const double NEG = -1e15;
+    const int W = 2 * band + 1, WP = W + 2;
+    double dp_stk[6 * 323];
+    for (int t = 0; t < 6 * WP; ++t) dp_stk[t] = NEG;
+    double *Mp = dp_stk, *Ip = dp_stk + WP, *Dp = dp_stk + 2 * WP;
+    double *Mc = dp_stk + 3 * WP, *Ic = dp_stk + 4 * WP, *Dc = dp_stk + 5 * WP;
+    Mp[band + 1] = 0.0;
+    const double go = sm.gap_open, ge = sm.gap_ext, mm_m = sm.match, mm_x = sm.mismatch;
+    for (int j = 1; j <= std::min(rl, band); ++j) Dp[j + band + 1] = go + (j - 1) * ge;
+    for (int i = 1; i <= ql; ++i) {
+        const int j_lo = std::max(0, i - band), j_hi = std::min(rl, i + band);
+        const uint8_t qb = qarr[i - 1];
+        const int k_lo = j_lo - i + band, k_hi = j_hi - i + band;
+        Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = NEG;
+        Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
+        for (int j = j_lo; j <= j_hi; ++j) {
+            const int c = (j - i + band) + 1;
+            if (j == 0) { Mc[c] = Dc[c] = NEG; Ic[c] = go + (i - 1) * ge; continue; }
+            Ic[c] = std::max(Mp[c + 1] + go, Ip[c + 1] + ge);
+            Dc[c] = std::max(Mc[c - 1] + go, Dc[c - 1] + ge);
+            Mc[c] = std::max(Mp[c], std::max(Ip[c], Dp[c])) + ((qb < 4 && qb == rarr[j - 1]) ? mm_m : mm_x);
+        }
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+    }
+    const int end_c = (rl - ql) + band + 1;
+    return std::max(Mp[end_c], std::max(Ip[end_c], Dp[end_c]));
 }
 
 static inline std::tuple<int, int, double> banded_end_extend(
@@ -2151,39 +3379,111 @@ static inline std::tuple<int, int, double> banded_end_extend(
     if (ql <= 0 || rl <= 0) return {0, 0, 0.0};
     uint64_t r_lo = (dir > 0) ? r_anchor : (r_anchor - uint64_t(rl));
     const bool has_n = genome.has_n(r_lo, uint64_t(rl));
-    constexpr int B = 14, W = 2 * B + 1;
+    uint8_t rarr[72];
+    if (!has_n) genome.extract_bases_fast(r_lo, static_cast<uint32_t>(rl), rarr);
+    else for (int j = 0; j < rl; ++j) rarr[j] = genome.get_base_safe(r_lo + j);
+    if (dir < 0) std::reverse(rarr, rarr + rl);
+    constexpr int B = 14, W = 2 * B + 1, WP = W + 2;
     const double NEG = -1e15;
-    double M_prev[W], I_prev[W], D_prev[W], M_cur[W], I_cur[W], D_cur[W];
-    for (int k = 0; k < W; ++k) { M_prev[k] = I_prev[k] = D_prev[k] = NEG; }
-    M_prev[B] = 0.0;
-    for (int j = 1; j <= std::min(rl, B); ++j) D_prev[j + B] = sm.gap_open + (j - 1) * sm.gap_ext;
+    double buf[6 * WP];
+    for (int t = 0; t < 6 * WP; ++t) buf[t] = NEG;
+    double *Mp = buf, *Ip = buf + WP, *Dp = buf + 2 * WP;
+    double *Mc = buf + 3 * WP, *Ic = buf + 4 * WP, *Dc = buf + 5 * WP;
+    const double go = sm.gap_open, ge = sm.gap_ext, mm_m = sm.match, mm_x = sm.mismatch;
+    Mp[B + 1] = 0.0;
+    for (int j = 1; j <= std::min(rl, B); ++j) Dp[j + B + 1] = go + (j - 1) * ge;
 
     double best_sc = 0.0; int best_i = 0, best_j = 0;
     for (int i = 1; i <= ql; ++i) {
-        for (int k = 0; k < W; ++k) { M_cur[k] = I_cur[k] = D_cur[k] = NEG; }
-        int j_lo = std::max(0, i - B), j_hi = std::min(rl, i + B);
-        uint8_t qb = base2bit(dir > 0 ? q[q_anchor + i - 1] : q[q_anchor - i]);
+        const int j_lo = std::max(0, i - B), j_hi = std::min(rl, i + B);
+        const uint8_t qb = base2bit(dir > 0 ? q[q_anchor + i - 1] : q[q_anchor - i]);
+        const int k_lo = j_lo - i + B, k_hi = j_hi - i + B;
+        Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = NEG;
+        Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
         double row_max = NEG;
         for (int j = j_lo; j <= j_hi; ++j) {
-            int k = (j - i) + B;
-            if (j == 0) { I_cur[k] = sm.gap_open + (i - 1) * sm.gap_ext; continue; }
-            int kup = k + 1;
-            if (kup < W) I_cur[k] = std::max(M_prev[kup] + sm.gap_open, I_prev[kup] + sm.gap_ext);
-            if (k > 0) D_cur[k] = std::max(M_cur[k - 1] + sm.gap_open, D_cur[k - 1] + sm.gap_ext);
-            uint64_t rp = (dir > 0) ? (r_anchor + j - 1) : (r_anchor - j);
-            uint8_t rb = has_n ? genome.get_base_safe(rp) : genome.get_base_fast(rp);
-            M_cur[k] = std::max({M_prev[k], I_prev[k], D_prev[k]}) + ((qb < 4 && qb == rb) ? sm.match : sm.mismatch);
-            double sc = std::max({M_cur[k], I_cur[k], D_cur[k]});
+            const int c = (j - i + B) + 1;
+            if (j == 0) { Mc[c] = Dc[c] = NEG; Ic[c] = go + (i - 1) * ge; continue; }
+            Ic[c] = std::max(Mp[c + 1] + go, Ip[c + 1] + ge);
+            Dc[c] = std::max(Mc[c - 1] + go, Dc[c - 1] + ge);
+            Mc[c] = std::max(Mp[c], std::max(Ip[c], Dp[c])) + ((qb < 4 && qb == rarr[j - 1]) ? mm_m : mm_x);
+            double sc = std::max(Mc[c], std::max(Ic[c], Dc[c]));
             if (sc > row_max) row_max = sc;
             if (sc > best_sc) { best_sc = sc; best_i = i; best_j = j; }
         }
         if (row_max < best_sc - 25.0) break;
-        std::memcpy(M_prev, M_cur, sizeof(M_cur));
-        std::memcpy(I_prev, I_cur, sizeof(I_cur));
-        std::memcpy(D_prev, D_cur, sizeof(D_cur));
+        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
     }
     return {best_i, best_j, best_sc};
 }
+
+#if VERNIER_HAS_X86_SIMD
+__attribute__((target("avx2,bmi2")))
+static inline void bridge_scan_8mer_avx2(
+    uint64_t r_lo, uint64_t r_end, uint32_t q_lo,
+    const uint64_t* gbits, size_t nbits,
+    const uint64_t* present, const int32_t* head, const int32_t* next_pos,
+    std::vector<Anchor>& local_anc
+) {
+    constexpr int K8 = 8;
+    uint64_t rp = r_lo;
+    while (rp < r_end) {
+        uint64_t w = rp >> 5;
+        uint32_t off = static_cast<uint32_t>(rp & 31ULL);
+        uint64_t word = gbits[w] >> (off << 1);
+        if (off != 0 && w + 1 < nbits) word |= gbits[w + 1] << ((32U - off) << 1);
+        uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(25ULL, r_end - rp));
+        uint32_t j = 0;
+        for (; j + 8 <= chunk; j += 8) {
+            uint16_t r0 = static_cast<uint16_t>(word & 0xFFFFU);
+            uint16_t r1 = static_cast<uint16_t>((word >> 2) & 0xFFFFU);
+            uint16_t r2 = static_cast<uint16_t>((word >> 4) & 0xFFFFU);
+            uint16_t r3 = static_cast<uint16_t>((word >> 6) & 0xFFFFU);
+            uint16_t r4 = static_cast<uint16_t>((word >> 8) & 0xFFFFU);
+            uint16_t r5 = static_cast<uint16_t>((word >> 10) & 0xFFFFU);
+            uint16_t r6 = static_cast<uint16_t>((word >> 12) & 0xFFFFU);
+            uint16_t r7 = static_cast<uint16_t>((word >> 14) & 0xFFFFU);
+            uint64_t any = ((present[r0 >> 6] >> (r0 & 63U)) | (present[r1 >> 6] >> (r1 & 63U)) |
+                            (present[r2 >> 6] >> (r2 & 63U)) | (present[r3 >> 6] >> (r3 & 63U)) |
+                            (present[r4 >> 6] >> (r4 & 63U)) | (present[r5 >> 6] >> (r5 & 63U)) |
+                            (present[r6 >> 6] >> (r6 & 63U)) | (present[r7 >> 6] >> (r7 & 63U))) & 1ULL;
+            if (__builtin_expect(any != 0, 0)) {
+                uint16_t rs[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+                for (uint32_t u = 0; u < 8; ++u) {
+                    uint16_t rv = rs[u];
+                    if ((present[rv >> 6] >> (rv & 63U)) & 1ULL) {
+                        int32_t qps[3]; int cnt = 0;
+                        int32_t qp = head[rv];
+                        while (qp >= 0 && cnt < 3) { qps[cnt++] = qp; qp = next_pos[qp]; }
+                        uint64_t rstart = rp + j + u;
+                        for (int c = cnt - 1; c >= 0; --c) {
+                            local_anc.push_back({q_lo + static_cast<uint32_t>(qps[c]), rstart, K8, 2.0f});
+                        }
+                        if (local_anc.size() > 2500) return;
+                    }
+                }
+            }
+            word >>= 16;
+        }
+        for (; j < chunk; ++j) {
+            uint16_t rv = static_cast<uint16_t>(word & 0xFFFFU);
+            if (__builtin_expect((present[rv >> 6] >> (rv & 63U)) & 1ULL, 0)) {
+                int32_t qps[3]; int cnt = 0;
+                int32_t qp = head[rv];
+                while (qp >= 0 && cnt < 3) { qps[cnt++] = qp; qp = next_pos[qp]; }
+                uint64_t rstart = rp + j;
+                for (int c = cnt - 1; c >= 0; --c) {
+                    local_anc.push_back({q_lo + static_cast<uint32_t>(qps[c]), rstart, K8, 2.0f});
+                }
+                if (local_anc.size() > 2500) return;
+            }
+            word >>= 2;
+        }
+        rp += chunk;
+    }
+}
+
+#endif
 
 static inline void bridge_local_gap_8mer(
     const std::string& q, uint32_t q_lo, uint32_t q_hi,
@@ -2196,47 +3496,101 @@ static inline void bridge_local_gap_8mer(
     static constexpr int K8 = 8;
     const uint32_t qspan = q_hi - q_lo;
     thread_local std::vector<int32_t> head(65536, -1);
+    thread_local uint64_t present[1024]{}; // 8 KB L1-resident presence bitset (1 bit per 8-mer)
     thread_local std::vector<int32_t> next_pos;
     thread_local std::vector<uint16_t> dirty;
     next_pos.assign(qspan, -1); dirty.clear();
 
+    // Store query 8-mers in LSB-first order (base i at bits 0..1) to match PackedGenome::bits directly
     uint16_t v = 0; int valid = 0;
     for (uint32_t i = 0; i < qspan; ++i) {
         uint8_t b = base2bit(q[q_lo + i]);
         if (b >= 4) { valid = 0; v = 0; continue; }
-        v = static_cast<uint16_t>(((v << 2) | b) & 0xFFFFU);
+        v = static_cast<uint16_t>((v >> 2) | (uint16_t(b) << 14));
         if (++valid >= K8) {
             int32_t qp = static_cast<int32_t>(i - K8 + 1);
-            if (head[v] < 0) dirty.push_back(v);
+            if (head[v] < 0) {
+                dirty.push_back(v);
+                present[v >> 6] |= (1ULL << (v & 63U));
+            }
             next_pos[qp] = head[v];
             head[v] = qp;
         }
     }
     if (dirty.empty()) return;
 
-    std::vector<Anchor> local_anc; local_anc.reserve(512);
-    uint16_t rv = 0; valid = 0;
-    for (uint64_t rp = r_lo; rp < r_hi; ++rp) {
-        uint8_t b = genome.get_base_fast(rp);
-        rv = static_cast<uint16_t>(((rv << 2) | b) & 0xFFFFU);
-        if (++valid >= K8) {
-            int32_t qp = head[rv];
-            if (qp >= 0) {
-                uint64_t rstart = rp - K8 + 1;
+    thread_local std::vector<Anchor> local_anc;
+    local_anc.clear();
+    const uint64_t r_end = r_hi - K8 + 1;
+    uint64_t rp = r_lo;
+    const uint64_t* gbits = genome.bits.ptr;
+    const size_t nbits = genome.bits.size();
+#if VERNIER_HAS_X86_SIMD
+    if (cpu_has_avx2_bmi2()) {
+        bridge_scan_8mer_avx2(r_lo, r_end, q_lo, gbits, nbits, present, head.data(), next_pos.data(), local_anc);
+        rp = r_end;
+    }
+#endif
+    while (rp < r_end) {
+        uint64_t w = rp >> 5;
+        uint32_t off = static_cast<uint32_t>(rp & 31ULL);
+        uint64_t word = gbits[w] >> (off << 1);
+        if (off != 0 && w + 1 < nbits) word |= gbits[w + 1] << ((32U - off) << 1);
+        uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(25ULL, r_end - rp));
+        uint32_t j = 0;
+        for (; j + 4 <= chunk; j += 4) {
+            uint16_t r0 = static_cast<uint16_t>(word & 0xFFFFU);
+            uint16_t r1 = static_cast<uint16_t>((word >> 2) & 0xFFFFU);
+            uint16_t r2 = static_cast<uint16_t>((word >> 4) & 0xFFFFU);
+            uint16_t r3 = static_cast<uint16_t>((word >> 6) & 0xFFFFU);
+            uint64_t any = ((present[r0 >> 6] >> (r0 & 63U)) |
+                            (present[r1 >> 6] >> (r1 & 63U)) |
+                            (present[r2 >> 6] >> (r2 & 63U)) |
+                            (present[r3 >> 6] >> (r3 & 63U))) & 1ULL;
+            if (__builtin_expect(any != 0, 0)) {
+                uint16_t rs[4] = {r0, r1, r2, r3};
+                for (uint32_t u = 0; u < 4; ++u) {
+                    uint16_t rv = rs[u];
+                    if ((present[rv >> 6] >> (rv & 63U)) & 1ULL) {
+                        int32_t qp = head[rv];
+                        uint64_t rstart = rp + j + u;
+                        int cnt = 0;
+                        while (qp >= 0 && cnt < 3) {
+                            local_anc.push_back({q_lo + static_cast<uint32_t>(qp), rstart, K8, 2.0f});
+                            qp = next_pos[qp]; cnt++;
+                        }
+                        if (local_anc.size() > 2500) { rp = r_end; j = chunk; break; }
+                    }
+                }
+            }
+            word >>= 8;
+        }
+        for (; j < chunk; ++j) {
+            uint16_t rv = static_cast<uint16_t>(word & 0xFFFFU);
+            if (__builtin_expect((present[rv >> 6] >> (rv & 63U)) & 1ULL, 0)) {
+                int32_t qp = head[rv];
+                uint64_t rstart = rp + j;
                 int cnt = 0;
                 while (qp >= 0 && cnt < 3) {
                     local_anc.push_back({q_lo + static_cast<uint32_t>(qp), rstart, K8, 2.0f});
                     qp = next_pos[qp]; cnt++;
                 }
+                if (local_anc.size() > 2500) { rp = r_end; break; }
             }
+            word >>= 2;
         }
+        rp += chunk;
     }
-    for (uint16_t k8 : dirty) head[k8] = -1;
+    for (uint16_t k8 : dirty) { head[k8] = -1; present[k8 >> 6] = 0; }
     if (local_anc.size() < 2 || local_anc.size() > 2500) return;
 
-    auto chains = chain_anchors(local_anc, gtf, genome, 1);
-    if (chains.empty() || chains[0].score < 22.0) return;
-    for (const auto& a : chains[0].anchors) {
+    thread_local ChainArena bridge_arena;
+    bridge_arena.clear();
+    chain_anchors_arena(local_anc, gtf, genome, bridge_arena, 0, 1, 22.0);
+    if (bridge_arena.refs.empty() || bridge_arena.refs[0].score < 22.0) return;
+    const auto& bref = bridge_arena.refs[0];
+    for (uint32_t bi = 0; bi < bref.len; ++bi) {
+        const auto& a = bridge_arena.pool[bref.off + bi];
         if (new_blocks.empty()) new_blocks.push_back({a.qpos, a.qpos + a.len, a.rpos, a.rpos + a.len});
         else {
             auto& [pq0, pq1, pr0, pr1] = new_blocks.back();
@@ -2250,7 +3604,8 @@ static inline void bridge_local_gap_8mer(
 static inline AlignmentResult refine_chain_splice(
     const std::string& q,
     bool is_rc,
-    const Chain& chain,
+    const Anchor* chain_anchors,
+    size_t chain_len,
     const PackedGenome& genome,
     const GTFModel& gtf,
     const ScoringModel& sm,
@@ -2260,11 +3615,13 @@ static inline AlignmentResult refine_chain_splice(
 ) {
     AlignmentResult res;
     res.is_rc = is_rc;
-    if (chain.anchors.empty()) return res;
+    if (chain_len == 0) return res;
 
     struct Block { uint32_t q0, q1; uint64_t r0, r1; };
     std::vector<Block> blocks;
-    for (const auto& a : chain.anchors) {
+    blocks.reserve(std::min<size_t>(chain_len, 16ULL));
+    for (size_t ai = 0; ai < chain_len; ++ai) {
+        const auto& a = chain_anchors[ai];
         if (blocks.empty()) blocks.push_back({a.qpos, a.qpos + a.len, a.rpos, a.rpos + a.len});
         else {
             auto& prev = blocks.back();
@@ -2288,6 +3645,28 @@ static inline AlignmentResult refine_chain_splice(
         if (b.r1 > c_hi) { uint64_t trim = b.r1 - c_hi; b.r1 = c_hi; b.q1 = (b.q1 > trim) ? uint32_t(b.q1 - trim) : b.q0; }
     }
 
+    // Fast path: single block covering entire query cleanly (skips all rescue/snap/prune loops, bit-identical!)
+    if (blocks.size() == 1 && blocks[0].q0 == 0 && blocks[0].q1 == qlen && blocks[0].r1 > blocks[0].r0) {
+        const auto& b = blocks[0];
+        res.score = align_exon_block(q, 0, qlen, genome, b.r0, b.r1, sm, res.cigar);
+        res.ref_blocks.push_back({b.r0, b.r1});
+        res.mapped = true;
+        res.chrom_idx = chain_cid;
+        res.ref_start = b.r0 - c_lo;
+        res.ref_end = b.r1 - c_lo;
+        res.splice_strand = 0;
+        if (res.score >= std::log2(std::max<double>(16.0, double(genome.total_len)))) {
+            thread_local std::vector<uint8_t> g_st_tmp;
+            gtf.annotate_alignment(res.ref_blocks, is_rc, protocol_strand, res.gene_hits, res.splice_status, res.tx_hits, &g_st_tmp);
+            res.gene_splice_mask.resize(res.gene_hits.size());
+            for (size_t gi = 0; gi < res.gene_hits.size(); ++gi) {
+                uint8_t st = (gi < g_st_tmp.size() && g_st_tmp[gi] < 3) ? g_st_tmp[gi] : 2;
+                res.gene_splice_mask[gi] = static_cast<uint8_t>(1u << st);
+            }
+        }
+        return res;
+    }
+
     // 1. Local 8-mer gap-bridging for skipped internal noisy exons (top 2 chains only)
     if (allow_denovo_scan) for (size_t bi = 0; bi + 1 < blocks.size(); ++bi) {
         int64_t qgap = int64_t(blocks[bi + 1].q0) - int64_t(blocks[bi].q1);
@@ -2299,8 +3678,7 @@ static inline AlignmentResult refine_chain_splice(
             bridge_local_gap_8mer(q, qlo, qhi, genome, blocks[bi].r1 + 20, blocks[bi + 1].r0 - 20, gtf, rec);
             for (auto& [nq0, nq1, nr0, nr1] : rec) {
                 if (nq1 > nq0 + 16 && nr0 > blocks[bi].r1 + 25 && nr1 + 25 < blocks[bi + 1].r0) {
-                    std::vector<std::pair<int, char>> tmp_cig;
-                    if (align_exon_block(q, nq0, nq1, genome, nr0, nr1, sm, tmp_cig) > 14.0) {
+                    if (align_exon_block_score(q, nq0, nq1, genome, nr0, nr1, sm) > 14.0) {
                         blocks.insert(blocks.begin() + bi + 1, {nq0, nq1, nr0, nr1});
                         ++bi;
                     }
@@ -2360,8 +3738,7 @@ static inline AlignmentResult refine_chain_splice(
         std::vector<Block> pre;
         for (auto& [nq0, nq1, nr0, nr1] : rec) {
             if (nq1 > nq0 + 16 && nr1 + 25 < blocks.front().r0) {
-                std::vector<std::pair<int, char>> tmp_cig;
-                if (align_exon_block(q, nq0, nq1, genome, nr0, nr1, sm, tmp_cig) > 14.0) pre.push_back({nq0, nq1, nr0, nr1});
+                if (align_exon_block_score(q, nq0, nq1, genome, nr0, nr1, sm) > 14.0) pre.push_back({nq0, nq1, nr0, nr1});
             }
         }
         if (!pre.empty()) blocks.insert(blocks.begin(), pre.begin(), pre.end());
@@ -2372,8 +3749,7 @@ static inline AlignmentResult refine_chain_splice(
         bridge_local_gap_8mer(q, blocks.back().q1 > 6 ? blocks.back().q1 - 6 : blocks.back().q1, qlen, genome, blocks.back().r1 + 20, rhi, gtf, rec);
         for (auto& [nq0, nq1, nr0, nr1] : rec) {
             if (nq1 > nq0 + 16 && nr0 > blocks.back().r1 + 25) {
-                std::vector<std::pair<int, char>> tmp_cig;
-                if (align_exon_block(q, nq0, nq1, genome, nr0, nr1, sm, tmp_cig) > 14.0) blocks.push_back({nq0, nq1, nr0, nr1});
+                if (align_exon_block_score(q, nq0, nq1, genome, nr0, nr1, sm) > 14.0) blocks.push_back({nq0, nq1, nr0, nr1});
             }
         }
     }
@@ -2457,17 +3833,14 @@ static inline AlignmentResult refine_chain_splice(
                 uint8_t m2 = base2bit(q[eff_oh - 2]), m3 = base2bit(q[eff_oh - 1]);
                 if ((m0 | m1 | m2 | m3) >= 4) continue;
                 uint8_t d0 = is_ag ? 2 : 1, d1 = 3;
-                const uint32_t target12 = (uint32_t(m0)<<10)|(uint32_t(m1)<<8)|(uint32_t(m2)<<6)|(uint32_t(m3)<<4)|(uint32_t(d0)<<2)|uint32_t(d1);
+                const uint8_t pat[6] = {m0, m1, m2, m3, d0, d1};
                 uint64_t lo = (acc > c_lo + scan_win + 25) ? (acc - scan_win) : (c_lo + 25);
                 if (acc <= lo + 40) continue;
                 const uint64_t hi_d = acc - 35;
-                uint32_t cur12 = 0;
-                for (uint64_t p = hi_d - 3; p <= hi_d + 1; ++p) cur12 = ((cur12 << 2) | genome.get_base_fast(p)) & 0xFFFU;
-                for (uint64_t d = hi_d; d > lo; --d) {
-                    uint32_t win12 = (uint32_t(genome.get_base_fast(d - 4)) << 10) | (cur12 & 0x3FFU);
-                    if (win12 == target12) eval_cand(d, acc, false, denovo_shifts);
-                    cur12 = win12 >> 2;
-                }
+                // Original loop checked d in [lo + 1, hi_d] descending, matching genome[d-4..d+1] == pat[0..5]
+                genome.scan_kmer6_lsb_rev(lo + 1 - 4, hi_d + 1 - 4, pat, [&](uint64_t p) {
+                    eval_cand(p + 4, acc, false, denovo_shifts);
+                });
             }
         }
         if (best_gain > 0.0) {
@@ -2548,15 +3921,13 @@ static inline AlignmentResult refine_chain_splice(
                 uint8_t m2 = base2bit(q[eff_qstart + 2]), m3 = base2bit(q[eff_qstart + 3]);
                 if ((m0 | m1 | m2 | m3) >= 4) continue;
                 uint8_t a0 = 0, a1 = is_gt ? 2 : 1;
-                const uint32_t target12 = (uint32_t(a0)<<10)|(uint32_t(a1)<<8)|(uint32_t(m0)<<6)|(uint32_t(m1)<<4)|(uint32_t(m2)<<2)|uint32_t(m3);
+                const uint8_t pat[6] = {a0, a1, m0, m1, m2, m3};
                 uint64_t hi = std::min(c_hi - 25, d + scan_win);
                 if (hi <= d + 40) continue;
-                uint32_t cur12 = 0;
-                for (uint64_t p = d + 33; p <= d + 37; ++p) cur12 = ((cur12 << 2) | genome.get_base_fast(p)) & 0xFFFU;
-                for (uint64_t a = d + 35; a < hi; ++a) {
-                    cur12 = ((cur12 << 2) | genome.get_base_fast(a + 3)) & 0xFFFU;
-                    if (cur12 == target12) eval_cand(d, a, false, denovo_shifts);
-                }
+                // Original loop checked a in [d + 35, hi) ascending, matching genome[a-2..a+3] == pat[0..5]
+                genome.scan_kmer6_lsb_fwd(d + 35 - 2, hi - 2, pat, [&](uint64_t p) {
+                    eval_cand(d, p + 2, false, denovo_shifts);
+                });
             }
         }
         if (best_gain > 0.0) {
@@ -2580,11 +3951,15 @@ static inline AlignmentResult refine_chain_splice(
         int64_t rgap = int64_t(blocks[bi + 1].r0) - int64_t(blocks[bi].r1);
         if (qgap >= 3 && qgap <= 28 && rgap >= 80 && rgap <= 220000) {
             double best_ms = -1e9; Block best_m{0, 0, 0, 0}; int best_dl = 0, best_dr = 0;
-            for (int dl = -8; dl <= 4; ++dl) {
-                int64_t d1_64 = int64_t(blocks[bi].r1) + dl, qs_64 = int64_t(blocks[bi].q1) + dl;
-                if (d1_64 < int64_t(c_lo) + 25 || d1_64 + 25 >= int64_t(c_hi) || qs_64 < int64_t(blocks[bi].q0) + 1) continue;
-                uint64_t d1 = static_cast<uint64_t>(d1_64);
-                auto [lo1, hi1] = gtf.lookup_donor(d1);
+            uint64_t md_lo = (blocks[bi].r1 > c_lo + 33) ? (blocks[bi].r1 - 8) : (c_lo + 25);
+            uint64_t md_hi = (blocks[bi].r1 + 4 + 25 < c_hi) ? (blocks[bi].r1 + 4) : 0;
+            auto [mki0, mki1] = (md_lo <= md_hi) ? gtf.lookup_donor_key_range(md_lo, md_hi) : std::pair<uint32_t, uint32_t>{0, 0};
+            for (uint32_t mki = mki0; mki < mki1; ++mki) {
+                uint64_t d1 = gtf.donor_keys[mki];
+                int dl = int(int64_t(d1) - int64_t(blocks[bi].r1));
+                int64_t qs_64 = int64_t(blocks[bi].q1) + dl;
+                if (qs_64 < int64_t(blocks[bi].q0) + 1) continue;
+                uint32_t lo1 = gtf.donor_off[mki], hi1 = gtf.donor_off[mki + 1];
                 for (uint32_t e1 = lo1; e1 < hi1; ++e1) {
                     uint64_t a1 = gtf.donor_acc[e1];
                     if (a1 < d1 + 20 || a1 + 25 >= blocks[bi + 1].r0 || a1 + 30 >= c_hi) continue;
@@ -2614,49 +3989,91 @@ static inline AlignmentResult refine_chain_splice(
                 }
             }
             if (allow_denovo_scan && best_ms < 0.0) {
-                std::vector<std::pair<int, uint64_t>> c_dons, c_accs;
+                std::pair<int, uint64_t> c_dons[16]; int n_dons = 0;
+                std::pair<int, uint64_t> c_accs[16]; int n_accs = 0;
                 for (int dl = -8; dl <= 4; ++dl) {
                     int64_t d1_64 = int64_t(blocks[bi].r1) + dl;
                     if (d1_64 < int64_t(c_lo) + 25 || d1_64 + 25 >= int64_t(c_hi)) continue;
                     uint64_t d1 = static_cast<uint64_t>(d1_64);
-                    if ((genome.get_base_fast(d1) == 2 && genome.get_base_fast(d1 + 1) == 3) ||
-                        (genome.get_base_fast(d1) == 1 && genome.get_base_fast(d1 + 1) == 3)) c_dons.push_back({dl, d1});
+                    uint8_t b0 = genome.get_base_unchecked(d1), b1 = genome.get_base_unchecked(d1 + 1);
+                    if ((b0 == 2 || b0 == 1) && b1 == 3) c_dons[n_dons++] = {dl, d1};
                 }
                 for (int dr = -4; dr <= 8; ++dr) {
                     int64_t a2_64 = int64_t(blocks[bi + 1].r0) + dr;
                     if (a2_64 < int64_t(c_lo) + 25 || a2_64 + 25 >= int64_t(c_hi)) continue;
                     uint64_t a2 = static_cast<uint64_t>(a2_64);
-                    if ((genome.get_base_fast(a2 - 2) == 0 && genome.get_base_fast(a2 - 1) == 2) ||
-                        (genome.get_base_fast(a2 - 2) == 0 && genome.get_base_fast(a2 - 1) == 1)) c_accs.push_back({dr, a2});
+                    uint8_t b0 = genome.get_base_unchecked(a2 - 2), b1 = genome.get_base_unchecked(a2 - 1);
+                    if (b0 == 0 && (b1 == 2 || b1 == 1)) c_accs[n_accs++] = {dr, a2};
                 }
-                for (auto& [dl, d1] : c_dons) {
-                    bool is_plus = (genome.get_base_fast(d1) == 2);
+                static const double LOG2_13 = std::log2(13.0);
+                constexpr uint64_t REP = 0x5555555555555555ULL;
+                const uint64_t nb = genome.bits.size();
+                for (int di = 0; di < n_dons; ++di) {
+                    int dl = c_dons[di].first; uint64_t d1 = c_dons[di].second;
+                    bool is_plus = (genome.get_base_unchecked(d1) == 2);
                     int64_t qs_64 = int64_t(blocks[bi].q1) + dl;
                     if (qs_64 < int64_t(blocks[bi].q0) + 1) continue;
-                    for (auto& [dr, a2] : c_accs) {
-                        if (is_plus != (genome.get_base_fast(a2 - 1) == 2)) continue;
+                    for (int ai = 0; ai < n_accs; ++ai) {
+                        int dr = c_accs[ai].first; uint64_t a2 = c_accs[ai].second;
+                        if (is_plus != (genome.get_base_unchecked(a2 - 1) == 2)) continue;
                         int64_t qe_64 = int64_t(blocks[bi + 1].q0) + dr;
                         if (qe_64 > int64_t(blocks[bi + 1].q1)) continue;
                         int64_t mlen = qe_64 - qs_64;
                         if (mlen < 6 || mlen > 25 || qs_64 + mlen > int64_t(qlen)) continue;
                         uint32_t qs = static_cast<uint32_t>(qs_64);
                         uint64_t rlo = d1 + 25, rhi = (a2 > c_lo + 25 + uint64_t(mlen)) ? (a2 - 25 - uint64_t(mlen)) : 0;
-                        for (uint64_t mp = rlo; mp < rhi; ++mp) {
-                            bool ok = is_plus
-                                ? (genome.get_base_fast(mp - 2) == 0 && genome.get_base_fast(mp - 1) == 2 && genome.get_base_fast(mp + mlen) == 2 && genome.get_base_fast(mp + mlen + 1) == 3)
-                                : (genome.get_base_fast(mp - 2) == 0 && genome.get_base_fast(mp - 1) == 1 && genome.get_base_fast(mp + mlen) == 1 && genome.get_base_fast(mp + mlen + 1) == 3);
-                            if (!ok) continue;
-                            int mm = 0;
-                            for (int k = 0; k < int(mlen); ++k) if (base2bit(q[qs + k]) != genome.get_base_fast(mp + k)) { if (++mm > 1) break; }
-                            if (mm > 1) continue;
-                            int8_t s1 = 1, s2 = 1;
-                            int lb0 = std::min(25, std::max(0, static_cast<int>(std::floor(std::log2(double(std::max<uint64_t>(21, a2 - d1)))))));
-                            double base_span_logp = gtf.intron_logp[lb0] - double(lb0);
-                            double ins_alt = sm.gap_open + double(std::max<int64_t>(0, mlen - 1)) * sm.gap_ext;
-                            double sc = (mlen - mm) * sm.match + mm * sm.mismatch - ins_alt +
-                                        gtf.score_junction(genome, d1, mp, s1, 13.0, false, req_st) +
-                                        gtf.score_junction(genome, mp + mlen, a2, s2, 13.0, false, req_st) - base_span_logp;
-                            if (sc > best_ms) { best_ms = sc; best_dl = dl; best_dr = dr; best_m = {qs, qs + uint32_t(mlen), mp, mp + uint64_t(mlen)}; }
+                        if (rlo >= rhi) continue;
+                        // Pack microexon query into LSB-first uint64 (mlen <= 25 -> 50 bits) + N-mask
+                        uint64_t q_pat = 0, q_n = 0;
+                        for (int k = 0; k < int(mlen); ++k) {
+                            uint8_t qb = base2bit(q[qs + k]);
+                            if (qb < 4) q_pat |= (uint64_t(qb) << (k << 1));
+                            else q_n |= (3ULL << (k << 1));
+                        }
+                        const uint64_t q_mask = (1ULL << (mlen << 1)) - 1ULL;
+                        const uint8_t la1 = is_plus ? 2 : 1; // AG or AC
+                        const uint64_t rd_lsb = is_plus ? (2ULL | (3ULL << 2)) : (1ULL | (3ULL << 2)); // GT or CT
+                        const uint64_t rep_a0 = 0ULL; // 'A' == 0
+                        const uint64_t rep_a1 = uint64_t(la1) * REP;
+                        const uint64_t rep_d0 = uint64_t(is_plus ? 2 : 1) * REP;
+                        const uint64_t rep_d1 = 3ULL * REP; // 'T' == 3
+                        const int sh_rd = int((mlen + 2) << 1);
+                        const uint64_t slo = rlo - 2, shi = rhi - 2; // scan p = mp - 2 in [slo, shi)
+                        const uint64_t w_lo = slo >> 5, w_hi = (shi - 1) >> 5;
+                        for (uint64_t wi = w_lo; wi <= w_hi; ++wi) {
+                            uint64_t w0 = genome.bits[wi];
+                            uint64_t w1 = (wi + 1 < nb) ? genome.bits[wi + 1] : 0ULL;
+                            uint64_t m = PackedGenome::swar_eq_base(w0, rep_a0)
+                                       & PackedGenome::swar_eq_base((w0 >> 2) | (w1 << 62), rep_a1);
+                            if (m) {
+                                // Also filter donor dinucleotide GT/CT at offset mlen+2 (6..25 -> 8..27 bases = 16..54 bits!)
+                                uint64_t wd0 = (w0 >> sh_rd) | (w1 << (64 - sh_rd));
+                                uint64_t wd1 = (w0 >> (sh_rd + 2)) | (w1 << (62 - sh_rd));
+                                m &= PackedGenome::swar_eq_base(wd0, rep_d0) & PackedGenome::swar_eq_base(wd1, rep_d1);
+                            }
+                            if (__builtin_expect(m != 0, 0)) {
+                                uint64_t base_p = wi << 5;
+                                while (m) {
+                                    uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(m)) >> 1;
+                                    uint64_t p = base_p + lane;
+                                    m &= m - 1;
+                                    if (p < slo || p >= shi) continue;
+                                    uint64_t mp = p + 2;
+                                    uint64_t gw = genome.get_word32_lsb(mp);
+                                    if (((gw >> (mlen << 1)) & 0xFULL) != rd_lsb) continue;
+                                    uint64_t diff = ((gw & q_mask) ^ q_pat) | q_n;
+                                    int mm = __builtin_popcountll((diff | (diff >> 1)) & REP);
+                                    if (mm > 1) continue;
+                                    int8_t s1 = 1, s2 = 1;
+                                    int lb0 = std::min(25, floor_log2_u64(std::max<uint64_t>(21, a2 - d1)));
+                                    double base_span_logp = gtf.intron_logp[lb0] - double(lb0);
+                                    double ins_alt = sm.gap_open + double(std::max<int64_t>(0, mlen - 1)) * sm.gap_ext;
+                                    double sc = (mlen - mm) * sm.match + mm * sm.mismatch - ins_alt +
+                                                gtf.score_junction_logss(genome, d1, mp, s1, LOG2_13, false, req_st) +
+                                                gtf.score_junction_logss(genome, mp + mlen, a2, s2, LOG2_13, false, req_st) - base_span_logp;
+                                    if (sc > best_ms) { best_ms = sc; best_dl = dl; best_dr = dr; best_m = {qs, qs + uint32_t(mlen), mp, mp + uint64_t(mlen)}; }
+                                }
+                            }
                         }
                     }
                 }
@@ -2704,86 +4121,194 @@ static inline AlignmentResult refine_chain_splice(
         }
         int64_t diag_L = int64_t(L.r1) - int64_t(L.q1), diag_R = int64_t(R.r0) - int64_t(R.q0);
         if (q_hi > q_lo && diag_R > diag_L + 20) {
-            int span = q_hi - q_lo;
-            std::vector<double> pref_L(span + 1, 0.0), suff_R(span + 1, 0.0);
+            int span = q_hi - q_lo; // guaranteed <= 72
+            uint8_t q_arr[76];
+            for (int k = 0; k < span; ++k) q_arr[k] = base2bit(q[q_lo + k]);
+            constexpr int B = 6, W = 2 * B + 1, WP = W + 2; // sentinel-padded columns 0 and 14
+            const int64_t r_L0 = int64_t(q_lo) + diag_L, r_R1 = int64_t(q_hi) + diag_R;
+            // Pre-extract padded reference windows: L covers [r_L0 - B, r_L0 + span + B + 2], R covers [r_R1 - span - B - 2, r_R1 + B]
+            const int64_t l_base = r_L0 - B;
+            const int l_len = span + 2 * B + 3;
+            uint8_t rb_L[92];
+            if (l_base >= int64_t(c_lo) && l_base + l_len <= int64_t(c_hi)) {
+                genome.extract_bases_fast(static_cast<uint64_t>(l_base), static_cast<uint32_t>(l_len), rb_L);
+            } else {
+                for (int k = 0; k < l_len; ++k) {
+                    int64_t rp = l_base + k;
+                    rb_L[k] = (rp >= int64_t(c_lo) && rp < int64_t(c_hi)) ? genome.get_base_unchecked(static_cast<uint64_t>(rp)) : 4;
+                }
+            }
+            const int64_t r_base = r_R1 - span - B - 2;
+            const int r_len = span + 2 * B + 3;
+            uint8_t rb_R[92];
+            if (r_base >= int64_t(c_lo) && r_base + r_len <= int64_t(c_hi)) {
+                genome.extract_bases_fast(static_cast<uint64_t>(r_base), static_cast<uint32_t>(r_len), rb_R);
+            } else {
+                for (int k = 0; k < r_len; ++k) {
+                    int64_t rp = r_base + k;
+                    rb_R[k] = (rp >= int64_t(c_lo) && rp < int64_t(c_hi)) ? genome.get_base_unchecked(static_cast<uint64_t>(rp)) : 4;
+                }
+            }
+            double pref_L[76], suff_R[76];
+            pref_L[0] = 0.0;
             for (int k = 0; k < span; ++k) {
-                uint8_t qb = base2bit(q[q_lo + k]);
-                int64_t rp = int64_t(q_lo) + k + diag_L;
-                uint8_t rb = (rp >= int64_t(c_lo) && rp < int64_t(c_hi)) ? genome.get_base_fast(static_cast<uint64_t>(rp)) : 4;
+                uint8_t qb = q_arr[k], rb = rb_L[B + k];
                 pref_L[k + 1] = pref_L[k] + ((qb < 4 && qb == rb) ? sm.match : sm.mismatch);
             }
+            suff_R[span] = 0.0;
             for (int k = span - 1; k >= 0; --k) {
-                uint8_t qb = base2bit(q[q_lo + k]);
-                int64_t rp = int64_t(q_lo) + k + diag_R;
-                uint8_t rb = (rp >= int64_t(c_lo) && rp < int64_t(c_hi)) ? genome.get_base_fast(static_cast<uint64_t>(rp)) : 4;
+                uint8_t qb = q_arr[k], rb = rb_R[B + 2 + k];
                 suff_R[k] = suff_R[k + 1] + ((qb < 4 && qb == rb) ? sm.match : sm.mismatch);
             }
+            // Hoist single annotated-donor binary search across entire [r_L0 - B, r_L0 + span + B] window
+            int64_t d_min64 = std::max<int64_t>(int64_t(c_lo) + 25, r_L0 - B);
+            int64_t d_max64 = std::min<int64_t>(int64_t(c_hi) - 26, r_L0 + span + B);
+            auto [ski0, ski1] = (d_min64 <= d_max64)
+                ? gtf.lookup_donor_key_range(static_cast<uint64_t>(d_min64), static_cast<uint64_t>(d_max64))
+                : std::pair<uint32_t, uint32_t>{0, 0};
+            const bool has_ann_d = (ski1 > ski0);
+            const double log2_span1 = std::log2(double(std::max(1, span + 1)));
+
+            const int lb_lin = std::min(25, floor_log2_u64(static_cast<uint64_t>(diag_R - diag_L)));
+            const double novel_ub_lin = LOG2_RHO_NOVEL + 0.5 * gtf.max_pwm_bits + (gtf.intron_logp[lb_lin] - double(lb_lin)) - log2_span1;
+            const double max_j_ub_lin = has_ann_d ? std::max(0.5, novel_ub_lin) : novel_ub_lin;
             double best_sp = -1e15; int best_k = span / 2, best_offL = 0, best_offR = 0;
             for (int k = 0; k <= span; ++k) {
-                int64_t d64 = int64_t(q_lo) + k + diag_L, a64 = int64_t(q_lo) + k + diag_R;
+                if (pref_L[k] + suff_R[k] + max_j_ub_lin <= best_sp) continue;
+                int64_t d64 = r_L0 + k, a64 = int64_t(q_lo) + k + diag_R;
                 if (d64 < int64_t(c_lo) + 25 || a64 + 25 >= int64_t(c_hi) || a64 <= d64 + 20) continue;
                 int8_t st = 1;
                 uint64_t du = static_cast<uint64_t>(d64), au = static_cast<uint64_t>(a64);
-                bool ann = gtf.is_annotated_junction(du, au);
-                double sc = pref_L[k] + suff_R[k] + gtf.score_junction(genome, du, au, st, ann ? 1.0 : double(std::max(1, span + 1)), ann, req_st, 0.0);
+                bool ann = has_ann_d && gtf.is_annotated_in_range(du, au, ski0, ski1);
+                double sc = pref_L[k] + suff_R[k] + gtf.score_junction_logss(genome, du, au, st, ann ? 0.0 : log2_span1, ann, req_st, 0.0);
                 if (sc > best_sp) { best_sp = sc; best_k = k; }
             }
-            int64_t bd0_64 = int64_t(q_lo) + best_k + diag_L, ba0_64 = int64_t(q_lo) + best_k + diag_R;
+            int64_t bd0_64 = r_L0 + best_k, ba0_64 = int64_t(q_lo) + best_k + diag_R;
             bool canon0 = false;
             if (bd0_64 >= int64_t(c_lo) + 2 && ba0_64 >= int64_t(c_lo) + 2 && bd0_64 + 2 < int64_t(c_hi) && ba0_64 < int64_t(c_hi)) {
-                uint64_t bd0 = static_cast<uint64_t>(bd0_64), ba0 = static_cast<uint64_t>(ba0_64);
-                canon0 = ((genome.get_base_fast(bd0) == 2 && genome.get_base_fast(bd0 + 1) == 3 && genome.get_base_fast(ba0 - 2) == 0 && genome.get_base_fast(ba0 - 1) == 2) ||
-                          (genome.get_base_fast(bd0) == 1 && genome.get_base_fast(bd0 + 1) == 3 && genome.get_base_fast(ba0 - 2) == 0 && genome.get_base_fast(ba0 - 1) == 1));
+                uint8_t d0 = rb_L[B + best_k], d1 = rb_L[B + best_k + 1];
+                uint8_t a0 = rb_R[B + best_k], a1 = rb_R[B + best_k + 1];
+                canon0 = ((d0 == 2 && d1 == 3 && a0 == 0 && a1 == 2) ||
+                          (d0 == 1 && d1 == 3 && a0 == 0 && a1 == 1));
             }
             if (!canon0 || (pref_L[best_k] + suff_R[best_k]) < span * sm.match - 10.0) {
-                constexpr int B = 6, W = 2 * B + 1; const double NEG = -1e15;
-                int64_t r_L0 = int64_t(q_lo) + diag_L, r_R1 = int64_t(q_hi) + diag_R;
-                thread_local std::vector<double> fM, fI, fD, bM, bI, bD;
-                size_t dpsz = size_t(span + 1) * W;
-                fM.assign(dpsz, NEG); fI.assign(dpsz, NEG); fD.assign(dpsz, NEG);
-                bM.assign(dpsz, NEG); bI.assign(dpsz, NEG); bD.assign(dpsz, NEG);
-                auto fidx = [&](int i, int off) -> int { return (off >= -B && off <= B) ? (i * W + (off + B)) : -1; };
-                fM[fidx(0, 0)] = 0.0; bM[fidx(0, 0)] = 0.0;
-                for (int off = 1; off <= B; ++off) { fD[fidx(0, off)] = sm.gap_open + (off - 1) * sm.gap_ext; bD[fidx(0, off)] = fD[fidx(0, off)]; }
-                for (int i = 1; i <= span; ++i) {
-                    uint8_t qbf = base2bit(q[q_lo + i - 1]), qbb = base2bit(q[q_hi - i]);
-                    for (int off = -B; off <= B; ++off) {
-                        int c = fidx(i, off), up = fidx(i - 1, off + 1), lf = fidx(i, off - 1), dg = fidx(i - 1, off);
-                        if (up >= 0) { fI[c] = std::max(fM[up] + sm.gap_open, fI[up] + sm.gap_ext); bI[c] = std::max(bM[up] + sm.gap_open, bI[up] + sm.gap_ext); }
-                        if (lf >= 0) { fD[c] = std::max(fM[lf] + sm.gap_open, fD[lf] + sm.gap_ext); bD[c] = std::max(bM[lf] + sm.gap_open, bD[lf] + sm.gap_ext); }
-                        if (dg >= 0) {
-                            int64_t rpf = r_L0 + (i - 1) + off, rpb = r_R1 - i - off;
-                            if (rpf >= int64_t(c_lo) && rpf < int64_t(c_hi))
-                                fM[c] = std::max({fM[dg], fI[dg], fD[dg]}) + ((qbf < 4 && qbf == genome.get_base_fast(static_cast<uint64_t>(rpf))) ? sm.match : sm.mismatch);
-                            if (rpb >= int64_t(c_lo) && rpb < int64_t(c_hi))
-                                bM[c] = std::max({bM[dg], bI[dg], bD[dg]}) + ((qbb < 4 && qbb == genome.get_base_fast(static_cast<uint64_t>(rpb))) ? sm.match : sm.mismatch);
+                // L1-resident 2-row DP (16 KB total instead of 52.5 KB) with split forward/backward loops
+                const double NEG = -1e15;
+                const double go = sm.gap_open, ge = sm.gap_ext, mm_m = sm.match, mm_x = sm.mismatch;
+                double f_best[73][W], b_best[73][W];
+                double f_rmax[73], b_rmax[73];
+                for (int i = 0; i < span; ++i) { f_rmax[i] = NEG; b_rmax[i] = NEG; }
+#if VERNIER_HAS_X86_SIMD
+                if (cpu_has_avx2_fma()) {
+                    snap_dp_fwd_avx2(span, q_arr, rb_L, go, ge, mm_m, mm_x, f_best, f_rmax);
+                    snap_dp_bwd_avx2(span, q_arr, rb_R, go, ge, mm_m, mm_x, b_best, b_rmax);
+                } else
+#endif
+                {
+                double rbuf[6 * WP];
+                // Forward pass
+                {
+                    for (int t = 0; t < 6 * WP; ++t) rbuf[t] = NEG;
+                    double *Mp = rbuf, *Ip = rbuf + WP, *Dp = rbuf + 2 * WP;
+                    double *Mc = rbuf + 3 * WP, *Ic = rbuf + 4 * WP, *Dc = rbuf + 5 * WP;
+                    Mp[B + 1] = 0.0;
+                    for (int off = 1; off <= B; ++off) Dp[off + B + 1] = go + (off - 1) * ge;
+                    for (int i = 1; i < span; ++i) {
+                        const uint8_t qbf = q_arr[i - 1];
+                        const uint8_t* rl_row = rb_L + (i - 1);
+                        Mc[0] = Ic[0] = Dc[0] = Mc[WP - 1] = Ic[WP - 1] = Dc[WP - 1] = NEG;
+                        for (int oi = 0; oi < W; ++oi) {
+                            const int c = oi + 1;
+                            Ic[c] = std::max(Mp[c + 1] + go, Ip[c + 1] + ge);
+                            Dc[c] = std::max(Mc[c - 1] + go, Dc[c - 1] + ge);
+                            uint8_t rbf = rl_row[oi];
+                            Mc[c] = (rbf < 4) ? (std::max(Mp[c], std::max(Ip[c], Dp[c])) + ((qbf == rbf) ? mm_m : mm_x)) : NEG;
+                            double fb = std::max(Mc[c], std::max(Ic[c], Dc[c]));
+                            f_best[i][oi] = fb;
+                            if (fb > f_rmax[i]) f_rmax[i] = fb;
                         }
+                        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
                     }
                 }
+                // Backward pass
+                {
+                    for (int t = 0; t < 6 * WP; ++t) rbuf[t] = NEG;
+                    double *Mp = rbuf, *Ip = rbuf + WP, *Dp = rbuf + 2 * WP;
+                    double *Mc = rbuf + 3 * WP, *Ic = rbuf + 4 * WP, *Dc = rbuf + 5 * WP;
+                    Mp[B + 1] = 0.0;
+                    for (int off = 1; off <= B; ++off) Dp[off + B + 1] = go + (off - 1) * ge;
+                    for (int i = 1; i < span; ++i) {
+                        const uint8_t qbb = q_arr[span - i];
+                        const uint8_t* rr_base = rb_R + (span - i + 2 * B + 2);
+                        Mc[0] = Ic[0] = Dc[0] = Mc[WP - 1] = Ic[WP - 1] = Dc[WP - 1] = NEG;
+                        for (int oi = 0; oi < W; ++oi) {
+                            const int c = oi + 1;
+                            Ic[c] = std::max(Mp[c + 1] + go, Ip[c + 1] + ge);
+                            Dc[c] = std::max(Mc[c - 1] + go, Dc[c - 1] + ge);
+                            uint8_t rbb = *(rr_base - oi);
+                            Mc[c] = (rbb < 4) ? (std::max(Mp[c], std::max(Ip[c], Dp[c])) + ((qbb == rbb) ? mm_m : mm_x)) : NEG;
+                            double bb = std::max(Mc[c], std::max(Ic[c], Dc[c]));
+                            b_best[i][oi] = bb;
+                            if (bb > b_rmax[i]) b_rmax[i] = bb;
+                        }
+                        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
+                    }
+                }
+                }
+                const double log2_spanw = std::log2(double(std::max(1, span * W)));
+                int64_t ilen_lo = std::max<int64_t>(21, (diag_R - diag_L) - 2 * B);
+                int64_t ilen_hi = std::max<int64_t>(21, (diag_R - diag_L) + 2 * B);
+                int lb_lo = std::min(25, floor_log2_u64(static_cast<uint64_t>(ilen_lo)));
+                int lb_hi = std::min(25, floor_log2_u64(static_cast<uint64_t>(ilen_hi)));
+                double max_ilen_lp = -1e18;
+                for (int lb = lb_lo; lb <= lb_hi; ++lb) {
+                    double v = gtf.intron_logp[lb] - double(lb);
+                    if (v > max_ilen_lp) max_ilen_lp = v;
+                }
+                const double novel_ub_dp = LOG2_RHO_NOVEL + 0.5 * gtf.max_pwm_bits + max_ilen_lp - log2_spanw;
+                const double max_j_ub_dp = has_ann_d ? std::max(0.5, novel_ub_dp) : novel_ub_dp;
+                struct SideD { uint64_t d; double fsc; int8_t oL; uint8_t is_p; };
+                struct SideA { uint64_t a; double bsc; int8_t oR; uint8_t is_p; };
+                SideD sd[W]; SideA sa[W];
                 for (int k = 1; k < span; ++k) {
-                    int bk = span - k;
-                    for (int oL = -B; oL <= B; ++oL) {
+                    const int bk = span - k;
+                    if (f_rmax[k] + b_rmax[bk] + max_j_ub_dp <= best_sp) continue;
+                    int nd = 0;
+                    for (int oi = 0; oi < W; ++oi) {
+                        uint8_t d0 = rb_L[k + oi], d1 = rb_L[k + oi + 1];
+                        if (d1 != 3 || (d0 != 2 && d0 != 1)) continue;
+                        double fsc = f_best[k][oi];
+                        if (fsc < -1e10) continue;
+                        const int oL = oi - B;
                         int64_t d64 = r_L0 + k + oL;
                         if (d64 < int64_t(c_lo) + 25 || d64 + 25 >= int64_t(c_hi)) continue;
-                        uint64_t d = static_cast<uint64_t>(d64);
-                        bool dp = (genome.get_base_fast(d) == 2 && genome.get_base_fast(d + 1) == 3);
-                        bool dm = (genome.get_base_fast(d) == 1 && genome.get_base_fast(d + 1) == 3);
-                        if (!dp && !dm) continue;
-                        int cf = fidx(k, oL); double fsc = std::max({fM[cf], fI[cf], fD[cf]});
-                        if (fsc < -1e10) continue;
-                        for (int oR = -B; oR <= B; ++oR) {
-                            int64_t a64 = r_R1 - bk - oR;
-                            if (a64 <= d64 + 20 || a64 < int64_t(c_lo) + 25 || a64 + 25 >= int64_t(c_hi)) continue;
-                            uint64_t a = static_cast<uint64_t>(a64);
-                            bool aok = dp ? (genome.get_base_fast(a - 2) == 0 && genome.get_base_fast(a - 1) == 2)
-                                          : (genome.get_base_fast(a - 2) == 0 && genome.get_base_fast(a - 1) == 1);
-                            if (!aok) continue;
-                            int cb = fidx(bk, oR); double bsc = std::max({bM[cb], bI[cb], bD[cb]});
-                            if (bsc < -1e10) continue;
+                        sd[nd++] = {static_cast<uint64_t>(d64), fsc, static_cast<int8_t>(oL), static_cast<uint8_t>(d0 == 2)};
+                    }
+                    if (nd == 0) continue;
+                    int na = 0;
+                    double max_bsc = NEG;
+                    for (int oi = 0; oi < W; ++oi) {
+                        const int ri = k + 2 * B - oi;
+                        uint8_t a0 = rb_R[ri], a1 = rb_R[ri + 1];
+                        if (a0 != 0 || (a1 != 2 && a1 != 1)) continue;
+                        double bsc = b_best[bk][oi];
+                        if (bsc < -1e10) continue;
+                        const int oR = oi - B;
+                        int64_t a64 = r_R1 - bk - oR;
+                        if (a64 < int64_t(c_lo) + 25 || a64 + 25 >= int64_t(c_hi)) continue;
+                        if (bsc > max_bsc) max_bsc = bsc;
+                        sa[na++] = {static_cast<uint64_t>(a64), bsc, static_cast<int8_t>(oR), static_cast<uint8_t>(a1 == 2)};
+                    }
+                    if (na == 0) continue;
+                    for (int di = 0; di < nd; ++di) {
+                        if (sd[di].fsc + max_bsc + max_j_ub_dp <= best_sp) continue;
+                        for (int ai = 0; ai < na; ++ai) {
+                            if (sd[di].is_p != sa[ai].is_p || sa[ai].a <= sd[di].d + 20) continue;
+                            if (sd[di].fsc + sa[ai].bsc + max_j_ub_dp <= best_sp) continue;
                             int8_t st = 1;
-                            bool ann = gtf.is_annotated_junction(d, a);
-                            double tot = fsc + bsc + gtf.score_junction(genome, d, a, st, ann ? 1.0 : double(std::max(1, span * W)), ann, req_st, 0.0);
-                            if (tot > best_sp) { best_sp = tot; best_k = k; best_offL = oL; best_offR = -oR; }
+                            bool ann = has_ann_d && gtf.is_annotated_in_range(sd[di].d, sa[ai].a, ski0, ski1);
+                            double tot = sd[di].fsc + sa[ai].bsc + gtf.score_junction_logss(genome, sd[di].d, sa[ai].a, st, ann ? 0.0 : log2_spanw, ann, req_st, 0.0);
+                            if (tot > best_sp) { best_sp = tot; best_k = k; best_offL = sd[di].oL; best_offR = -sa[ai].oR; }
                         }
                     }
                 }
@@ -2798,11 +4323,9 @@ static inline AlignmentResult refine_chain_splice(
     }
 
     // 5b. Prune spurious negative-gain unannotated terminal blocks using actual aligned block scores
-    thread_local std::vector<std::pair<int, char>> prune_cig;
     auto actual_block_score = [&](const Block& b) -> double {
         if (b.q1 <= b.q0 || b.r1 <= b.r0 || b.q1 > qlen || b.r0 < c_lo || b.r1 > c_hi) return -1e9;
-        prune_cig.clear();
-        return align_exon_block(q, b.q0, b.q1, genome, b.r0, b.r1, sm, prune_cig);
+        return align_exon_block_score(q, b.q0, b.q1, genome, b.r0, b.r1, sm);
     };
     while (blocks.size() >= 2) {
         bool pruned = false;
@@ -2829,21 +4352,21 @@ static inline AlignmentResult refine_chain_splice(
     if (blocks.size() >= 2) {
         bool has_unannot = false;
         double sum_unannot_jpen = 0.0;
-        double sum_all_b = 0.0, max_one_b = -1e18;
-        size_t best_bi = 0;
-        for (size_t i = 0; i < blocks.size(); ++i) {
-            double bs = actual_block_score(blocks[i]);
-            sum_all_b += bs;
-            if (bs > max_one_b) { max_one_b = bs; best_bi = i; }
-            if (i + 1 < blocks.size() && blocks[i + 1].r0 > blocks[i].r1 + 20) {
-                if (!gtf.is_annotated_junction(blocks[i].r1, blocks[i + 1].r0)) {
-                    has_unannot = true;
-                    int8_t st = 1;
-                    sum_unannot_jpen += gtf.score_junction(genome, blocks[i].r1, blocks[i + 1].r0, st, 1.0, false, req_st);
-                }
+        for (size_t i = 0; i + 1 < blocks.size(); ++i) {
+            if (blocks[i + 1].r0 > blocks[i].r1 + 20 && !gtf.is_annotated_junction(blocks[i].r1, blocks[i + 1].r0)) {
+                has_unannot = true;
+                int8_t st = 1;
+                sum_unannot_jpen += gtf.score_junction(genome, blocks[i].r1, blocks[i + 1].r0, st, 1.0, false, req_st);
             }
         }
         if (has_unannot) {
+            double sum_all_b = 0.0, max_one_b = -1e18;
+            size_t best_bi = 0;
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                double bs = actual_block_score(blocks[i]);
+                sum_all_b += bs;
+                if (bs > max_one_b) { max_one_b = bs; best_bi = i; }
+            }
             double total_multi = sum_all_b + sum_unannot_jpen;
             for (size_t i = 0; i + 1 < blocks.size(); ++i) {
                 if (blocks[i + 1].q0 > blocks[i].q1) {
@@ -2980,44 +4503,48 @@ static inline AlignmentResult align_read_fast(
     AlignmentResult best;
     const uint32_t L = static_cast<uint32_t>(seq.size());
     if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2 || L < uint32_t(idx.k)) return best;
-    std::string rc_seq = revcomp(seq);
+    thread_local std::string rc_seq;
+    revcomp_into(seq, rc_seq);
 
     thread_local std::vector<uint8_t> qbuf[2];
     thread_local std::vector<std::pair<uint32_t, uint64_t>> syncs[2];
     thread_local std::vector<VernierIndex::SeedHit> hits[2];
 
-    struct CandChain { int dir; Chain ch; };
-    std::vector<CandChain> cands;
+    thread_local ChainArena arena;
+    arena.clear();
     double max_ch_sc = -1e9;
     thread_local std::vector<Anchor> anchors;
+    idx.extract_and_lookup_both_strands(seq, rc_seq, qbuf, syncs, hits);
     for (int dir = 0; dir < 2; ++dir) {
-        idx.extract_and_lookup_syncmers(dir == 0 ? seq : rc_seq, qbuf[dir], syncs[dir], hits[dir]);
         idx.build_anchors_from_hits(L, qbuf[dir], syncs[dir], hits[dir], anchors);
         if (anchors.empty()) continue;
-        auto chs = chain_anchors(anchors, idx.gtf, idx.genome, 16);
-        for (auto& c : chs) {
-            if (c.score > max_ch_sc) max_ch_sc = c.score;
-            cands.push_back({dir, std::move(c)});
+        double min_keep = (dir == 1 && !arena.refs.empty() && max_ch_sc > 0.0) ? (max_ch_sc * 0.80 - 1e-9) : -1e18;
+        size_t prev_n = arena.refs.size();
+        chain_anchors_arena(anchors, idx.gtf, idx.genome, arena, dir, 16, min_keep);
+        for (size_t ci = prev_n; ci < arena.refs.size(); ++ci) {
+            if (arena.refs[ci].score > max_ch_sc) max_ch_sc = arena.refs[ci].score;
         }
     }
-    if (cands.empty()) return best;
+    if (arena.refs.empty()) return best;
 
     // Unbiased pure chain-score ordering (zero annotation/multi-exon bonus!)
-    std::sort(cands.begin(), cands.end(), [](const CandChain& a, const CandChain& b) {
-        return a.ch.score > b.ch.score;
+    std::sort(arena.refs.begin(), arena.refs.end(), [](const ChainArena::Ref& a, const ChainArena::Ref& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.dir != b.dir) return a.dir < b.dir;
+        return a.off < b.off;
     });
 
     // Score-window candidate enumeration (keeps all paralogs/parents within reach of leading chain, hardware guard <= 24)
     constexpr int max_try = 24;
     const double ch_window = 0.20 * max_ch_sc;
-    std::vector<AlignmentResult> refined;
-    refined.reserve(8);
+    thread_local std::vector<AlignmentResult> refined;
+    refined.clear();
     int tried = 0;
-    for (const auto& cc : cands) {
-        if (tried >= 1 && cc.ch.score < max_ch_sc - ch_window) break;
+    for (const auto& cc : arena.refs) {
+        if (tried >= 1 && cc.score < max_ch_sc - ch_window) break;
         if (tried >= max_try) break;
         const std::string& q = (cc.dir == 0) ? seq : rc_seq;
-        auto aln = refine_chain_splice(q, cc.dir == 1, cc.ch, idx.genome, idx.gtf, sm, protocol_strand, tried < 2, uint32_t(idx.k) + 2U);
+        auto aln = refine_chain_splice(q, cc.dir == 1, arena.pool.data() + cc.off, cc.len, idx.genome, idx.gtf, sm, protocol_strand, tried < 2, uint32_t(idx.k) + 2U);
         tried++;
         if (aln.mapped) refined.push_back(std::move(aln));
     }
@@ -3040,8 +4567,8 @@ static inline AlignmentResult align_read_fast(
 
     const double mm_window = 0.8 * (sm.match - sm.mismatch);
     struct GeneAgg { uint32_t g; double sc; uint8_t mask; };
-    std::vector<GeneAgg> gagg;
-    gagg.reserve(best.gene_hits.size() + 4);
+    thread_local std::vector<GeneAgg> gagg;
+    gagg.clear();
     for (size_t j = 0; j < best.gene_hits.size(); ++j) {
         uint8_t mk = (j < best.gene_splice_mask.size()) ? best.gene_splice_mask[j] : static_cast<uint8_t>(1u << std::min<uint8_t>(2, best.splice_status));
         gagg.push_back({best.gene_hits[j], top_sc, mk});

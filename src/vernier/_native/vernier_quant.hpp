@@ -44,6 +44,28 @@ static inline uint64_t q_fnv1a(const std::string& s) {
 // Pack ACGT strings up to 28 bp into a single uint64_t:
 //   bit 63 == 0 -> inline 2-bit packed: bits [58..62] = length (0..28), bits [0..2L-1] = 2-bit bases
 //   bit 63 == 1 -> fallback string-pool index in bits [0..62] (for >28 bp or strings containing 'N'/non-ACGT)
+static inline bool pack_dna_inline_ptr(const char* s, size_t n, uint64_t& out) {
+    if (n > 28) return false;
+    static constexpr uint8_t LUT[256] = {
+        4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+        4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+        4,0,4,1,4,4,4,2,4,4,4,4,4,4,4,4, 4,4,4,4,3,4,4,4,4,4,4,4,4,4,4,4,
+        4,0,4,1,4,4,4,2,4,4,4,4,4,4,4,4, 4,4,4,4,3,4,4,4,4,4,4,4,4,4,4,4,
+        4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+        4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+        4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+        4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+    };
+    uint64_t v = uint64_t(n) << 58;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t b = LUT[static_cast<unsigned char>(s[i])];
+        if (b >= 4) return false;
+        v |= (uint64_t(b) << (2 * i));
+    }
+    out = v;
+    return true;
+}
+
 static inline bool pack_dna_inline(const std::string& s, uint64_t& out) {
     if (s.size() > 28) return false;
     uint64_t v = uint64_t(s.size()) << 58;
@@ -112,6 +134,14 @@ struct MolAccumulator {
 
     // Compact global barcode counts (~24 B per distinct CB) + 64-byte exact UMI base composition for Rényi-2 M_eff
     std::unordered_map<uint64_t, uint64_t> cb_counts;
+    std::unordered_map<uint64_t, uint64_t> cb_counts_sh[N_SHARDS];
+    void merge_shard_cb_counts() {
+        for (uint32_t sh = 0; sh < N_SHARDS; ++sh) {
+            if (cb_counts_sh[sh].empty()) continue;
+            for (const auto& [pk, cnt] : cb_counts_sh[sh]) cb_counts[pk] += cnt;
+            cb_counts_sh[sh].clear();
+        }
+    }
     uint64_t umi_base_cnt[4] = {0, 0, 0, 0};
     uint64_t umi_len_sum = 0;
     uint64_t umi_n_obs = 0;
@@ -195,6 +225,53 @@ struct MolAccumulator {
         if (pack_dna_inline(s, pk)) return pk;
         auto [it, ins] = umi_fallback_map.emplace(s, (1ULL << 63) | static_cast<uint64_t>(umi_fallback_pool.size()));
         if (ins) umi_fallback_pool.push_back(s);
+        return it->second;
+    }
+
+    uint32_t intern_gene_eq_raw(
+        const uint32_t* g_ptr, uint32_t g_len, uint8_t status,
+        const uint8_t* gm_ptr, const uint8_t* gw_ptr
+    ) {
+        if (__builtin_expect(g_len == 1, 1)) {
+            uint32_t g = g_ptr[0];
+            if (__builtin_expect(g >= single_gene_eq_id.size(), 0)) single_gene_eq_id.resize(g + 1024, UINT32_MAX);
+            uint32_t& id = single_gene_eq_id[g];
+            if (__builtin_expect(id == UINT32_MAX, 0)) {
+                id = static_cast<uint32_t>(gene_eq_pool.size());
+                gene_eq_pool.push_back({g});
+                gene_eq_meta.push_back({});
+            }
+            return id;
+        }
+        GeneEqKey key;
+        key.genes.assign(g_ptr, g_ptr + g_len);
+        if (gm_ptr) key.masks.assign(gm_ptr, gm_ptr + g_len);
+        else key.masks.assign(g_len, static_cast<uint8_t>(1u << std::min<uint8_t>(2, status)));
+        bool all_255 = true;
+        if (gw_ptr) {
+            for (uint32_t i = 0; i < g_len; ++i) if (gw_ptr[i] != 255) { all_255 = false; break; }
+            if (!all_255) key.weights.assign(gw_ptr, gw_ptr + g_len);
+        }
+        auto [it, ins] = gene_eq_map.emplace(std::move(key), static_cast<uint32_t>(gene_eq_pool.size()));
+        if (ins) {
+            gene_eq_pool.push_back(it->first.genes);
+            gene_eq_meta.push_back({it->first.masks, it->first.weights});
+        }
+        return it->second;
+    }
+
+    uint32_t intern_tx_eq_raw(const uint32_t* t_ptr, uint32_t t_len) {
+        if (t_len == 0) return UINT32_MAX;
+        if (t_len == 1) {
+            uint32_t t = t_ptr[0];
+            if (t >= single_tx_eq_id.size()) single_tx_eq_id.resize(t + 4096, UINT32_MAX);
+            uint32_t& id = single_tx_eq_id[t];
+            if (id == UINT32_MAX) { id = static_cast<uint32_t>(tx_eq_pool.size()); tx_eq_pool.push_back({t}); }
+            return id;
+        }
+        std::vector<uint32_t> tv(t_ptr, t_ptr + t_len);
+        auto [it, ins] = tx_eq_map.emplace(std::move(tv), static_cast<uint32_t>(tx_eq_pool.size()));
+        if (ins) tx_eq_pool.push_back(it->first);
         return it->second;
     }
 

@@ -1,6 +1,7 @@
 """High-level VERNIER v0.3.0 API: Reference Indexing, Blind Chemistry Detection, Splice Alignment & Native C++20 Quantification."""
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from typing import Sequence
 
@@ -87,6 +88,15 @@ class Vernier:
         elif seqspec is not None:
             chem = load_seqspec(seqspec)
         else:
+            for dp in detect_pair:
+                try:
+                    if str(dp) == "-" or (dp.exists() and not stat.S_ISREG(dp.stat().st_mode)):
+                        raise ValueError(
+                            f"Cannot auto-detect chemistry from non-seekable stream {dp!r}; "
+                            "pass chemistry=ChemistrySpec(...) or seqspec=... explicitly."
+                        )
+                except OSError:
+                    pass
             chem = self.detect_chemistry(detect_pair)
         if export_seqspec_path is not None:
             export_seqspec(chem, detect_pair, export_seqspec_path)
