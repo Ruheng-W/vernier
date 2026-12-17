@@ -226,18 +226,15 @@ def _cross_locus_agreement(
     best_profiles.sort(key=lambda x: (x[0], x[1]), reverse=True)
     _, best_npairs, best_start, best_agree = best_profiles[0]
 
-    # Unbias conditioned window W1 using a disjoint high-agreement window W2!
-    other_cb = [p for p in var_pos if not (best_start <= p < best_start + anchor_win) and best_agree[p] > 0.50]
-    if len(other_cb) >= 4:
-        w2_pos = other_cb[:8]
-        buckets2: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    def _agree_given(cond_pos: list[int]) -> np.ndarray | None:
+        bk: dict[str, list[tuple[int, str]]] = defaultdict(list)
         for idx, (s, c) in enumerate(zip(cb_seqs, cdna_seqs)):
             if len(s) >= L:
-                wkey2 = "".join(s[p] for p in w2_pos)
-                if "N" not in wkey2:
-                    buckets2[wkey2].append((idx, c))
-        pairs2 = []
-        for items in buckets2.values():
+                wk = "".join(s[p] for p in cond_pos)
+                if "N" not in wk:
+                    bk[wk].append((idx, c))
+        prs = []
+        for items in bk.values():
             if len(items) < 2:
                 continue
             chosen = [items[0]]
@@ -248,36 +245,54 @@ def _cross_locus_agreement(
                         break
             for a in range(len(chosen)):
                 for b in range(a + 1, len(chosen)):
-                    pairs2.append((chosen[a][0], chosen[b][0]))
-                    if len(pairs2) >= 4000:
+                    prs.append((chosen[a][0], chosen[b][0]))
+                    if len(prs) >= 4000:
                         break
-                if len(pairs2) >= 4000:
+                if len(prs) >= 4000:
                     break
-            if len(pairs2) >= 4000:
+            if len(prs) >= 4000:
                 break
-        if len(pairs2) >= 20:
-            idx1b = np.fromiter((a for a, _ in pairs2), dtype=np.int64, count=len(pairs2))
-            idx2b = np.fromiter((b for _, b in pairs2), dtype=np.int64, count=len(pairs2))
-            arr2 = np.frombuffer("".join(s[:L] for s in cb_seqs if len(s) >= L).encode("ascii"), dtype=np.uint8)
-            if len(arr2) == len(cb_seqs) * L:
-                mat2 = arr2.reshape(len(cb_seqs), L)
-                a1b, a2b = mat2[idx1b], mat2[idx2b]
-                valid2 = ((a1b == 65) | (a1b == 67) | (a1b == 71) | (a1b == 84)) & ((a2b == 65) | (a2b == 67) | (a2b == 71) | (a2b == 84))
-                agree2 = np.where(valid2, (a1b == a2b).astype(np.float64), 0.25).mean(axis=0, dtype=np.float64)
-            else:
-                agree2 = np.zeros(L, dtype=np.float64)
-                for i1, i2 in pairs2:
-                    s1, s2 = cb_seqs[i1], cb_seqs[i2]
-                    for p in range(L):
-                        c1, c2 = s1[p], s2[p]
-                        if c1 in "ACGT" and c2 in "ACGT":
-                            if c1 == c2:
-                                agree2[p] += 1.0
-                        else:
-                            agree2[p] += 0.25
-                agree2 /= len(pairs2)
-            for p in range(best_start, best_start + anchor_win):
-                best_agree[p] = agree2[p]
+        if len(prs) < 20:
+            return None
+        i1a = np.fromiter((a for a, _ in prs), dtype=np.int64, count=len(prs))
+        i2a = np.fromiter((b for _, b in prs), dtype=np.int64, count=len(prs))
+        ar2 = np.frombuffer("".join(s[:L] for s in cb_seqs if len(s) >= L).encode("ascii"), dtype=np.uint8)
+        if len(ar2) == len(cb_seqs) * L:
+            m2 = ar2.reshape(len(cb_seqs), L)
+            a1b, a2b = m2[i1a], m2[i2a]
+            v2 = ((a1b == 65) | (a1b == 67) | (a1b == 71) | (a1b == 84)) & ((a2b == 65) | (a2b == 67) | (a2b == 71) | (a2b == 84))
+            return np.where(v2, (a1b == a2b).astype(np.float64), 0.25).mean(axis=0, dtype=np.float64)
+        ag2 = np.zeros(L, dtype=np.float64)
+        for i1, i2 in prs:
+            s1, s2 = cb_seqs[i1], cb_seqs[i2]
+            for p in range(L):
+                c1, c2 = s1[p], s2[p]
+                if c1 in "ACGT" and c2 in "ACGT":
+                    if c1 == c2:
+                        ag2[p] += 1.0
+                else:
+                    ag2[p] += 0.25
+        return ag2 / len(prs)
+
+    # Unbias W1 without ever conditioning on fewer than `anchor_win` bases (leave-half-out for 10-14 bp CBs like Drop-seq!)
+    other_cb = [p for p in var_pos if not (best_start <= p < best_start + anchor_win) and best_agree[p] > 0.50]
+    w1_pos = list(range(best_start, best_start + anchor_win))
+    if len(other_cb) >= anchor_win:
+        ag2 = _agree_given(other_cb[:anchor_win])
+        if ag2 is not None:
+            for p in w1_pos:
+                best_agree[p] = ag2[p]
+    elif len(other_cb) >= 4:
+        mid = len(w1_pos) // 2
+        left_h, right_h = w1_pos[:mid], w1_pos[mid:]
+        ag_l = _agree_given(other_cb + right_h)
+        ag_r = _agree_given(other_cb + left_h)
+        if ag_l is not None:
+            for p in left_h:
+                best_agree[p] = ag_l[p]
+        if ag_r is not None:
+            for p in right_h:
+                best_agree[p] = ag_r[p]
     return (best_agree, int(best_npairs)) if return_stats else best_agree
 
 
@@ -303,16 +318,16 @@ def infer_chemistry(
     # Measure genomic mappability via NativeIndex if supplied, else length+sequence diversity heuristic
     if native_index is not None:
         map_rates = [native_index.probe_mappability(p, 400) for p in paths]
+        stream_scores = list(map_rates)
     else:
-        # Pure sequence-based fallback when called without reference index:
-        # cDNA streams are longer (>=45 bp) OR have higher sequence diversity than droplet CB+UMI streams
         map_rates = []
+        stream_scores = []
         for st, ml in zip(streams, med_lens):
             if ml >= 45:
                 uniq_16 = len({s[5:21] for s in st[:1000] if len(s) >= 21}) / max(1, min(len(st), 1000))
-                map_rates.append(0.85 if uniq_16 > 0.75 else 0.15)
+                stream_scores.append(uniq_16)
             else:
-                map_rates.append(0.05)
+                stream_scores.append(0.0)
 
     # -------------------------------------------------------------------------
     # CASE 1: Single-file long-read scRNA-seq (ONT / PacBio Kinnex concatemers)
@@ -336,6 +351,7 @@ def infer_chemistry(
         def _extract_for_anchor(cand_anc: str, sample_reads):
             segs, cdnas = [], []
             n_anc_hits = 0
+            term_found = [""]
             for s_orig in sample_reads:
                 for s in (s_orig, s_orig.translate(rc_tbl)[::-1]):
                     pos = 0
@@ -355,32 +371,50 @@ def infer_chemistry(
                             n_anc_hits += 1
                             sub = s[start : start + 70]
                             pt = sub.find("TTTTTT")
+                            t_skip = 12
+                            t_kind = ""
+                            if pt < 0:
+                                for tso_cand in ("TTTCTTATATGGG", "AAGCAGTGGTATCAACGCAGAGT", "GTATCAACGCAGAGT"):
+                                    tp = sub.find(tso_cand[:10])
+                                    if tp >= 12:
+                                        pt = tp
+                                        t_skip = len(tso_cand)
+                                        t_kind = tso_cand
+                                        break
                             if pt < 0:
                                 for j in range(10, len(sub) - 6):
                                     if sub[j : j + 6].count("T") >= 5:
                                         pt = j
                                         break
                             if pt >= 12:
+                                eff_skip = t_skip
+                                if not t_kind:
+                                    j_t = start + pt
+                                    while j_t < len(s) and s[j_t] == "T":
+                                        j_t += 1
+                                    eff_skip = max(6, j_t - (start + pt))
                                 segs.append(sub[:pt])
-                                cdnas.append(s[start + pt + 12 : start + pt + 76])
+                                cdnas.append(s[start + pt + eff_skip : start + pt + eff_skip + 64])
+                                if t_kind and not term_found[0]:
+                                    term_found[0] = t_kind
                                 found_in_ori = True
                         pos = idx + len(cand_anc) + 120
                     if found_in_ori or anc_in_ori:
                         break
-            return segs, cdnas, n_anc_hits
+            return segs, cdnas, n_anc_hits, term_found[0]
 
         best_anc = non_poly[0][0]
         best_mult = max(1, round(non_poly[0][4])) if non_poly[0][4] >= 1.8 else 1
         best_yield = -1
         for m in non_poly:
-            s_try, _, _ = _extract_for_anchor(m[0], st[:300])
+            s_try, _, _, _ = _extract_for_anchor(m[0], st[:300])
             if len(s_try) > best_yield:
                 best_yield = len(s_try)
                 best_anc = m[0]
                 best_mult = max(1, round(m[4])) if m[4] >= 1.8 else 1
         anchor = best_anc
         concat_mult = best_mult
-        raw_segs, cdna_segs, n_anc_hits = _extract_for_anchor(anchor, st)
+        raw_segs, cdna_segs, n_anc_hits, lr_term = _extract_for_anchor(anchor, st)
 
         # Genuine barcoded long-read cassettes (10x ONT / Kinnex) pair the adapter with a poly-T spacer
         # in a large fraction of anchor-bearing reads AND show tightly concentrated cassette lengths (low IQR),
@@ -417,17 +451,22 @@ def infer_chemistry(
         if v0 > 0:
             pref_cons = "".join(Counter(x[p] for x in c_seqs).most_common(1)[0][0] for p in range(v0))
             full_anchor = anchor + pref_cons
+        if cb_len <= 0:
+            raise ValueError(
+                "VERNIER detected a barcoded long-read cassette but could not resolve a cell barcode span "
+                "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec."
+            )
         return ChemistrySpec(
             mode="long_read_concatemer" if concat_mult >= 2 else "long_read_single",
             cb_stream=0, cdna_stream=0, cb_len=cb_len, umi_len=umi_len,
-            anchor_seq=full_anchor, anchor_relative=True, concatemer=concat_mult,
+            anchor_seq=(f"{full_anchor}|{lr_term}" if lr_term else full_anchor), anchor_relative=True, concatemer=concat_mult,
             pilot_reads=len(st), map_rates=map_rates,
         )
 
     # -------------------------------------------------------------------------
     # CASE 2: Paired-end reads (10x v2/v3/5', untrimmed 150x150 R1, Drop-seq, Parse, inDrop, Smart-seq2, swapped SRA!)
     # -------------------------------------------------------------------------
-    if map_rates[0] > 0.40 and map_rates[1] > 0.40:
+    if stream_scores[0] > 0.40 and stream_scores[1] > 0.40:
         # Both mates map to genome — could be Smart-seq2 OR untrimmed 150x150 10x where R1 carries CB+UMI+TSO/polyT+cDNA!
         # Check the first 48 bp of BOTH mates for a structured cell-barcode block BEFORE declaring paired_no_cb!
         found_cb_stream = None
@@ -438,9 +477,10 @@ def infer_chemistry(
             Hc, _ = _pos_entropy_and_cov(streams[cand_s], Lc)
             ag_c, np_c = _cross_locus_agreement(streams[cand_s], streams[1 - cand_s], Lc, Hc, anchor_win=8, return_stats=True)
             n_cb_pos = int(np.sum((Hc >= 1.2) & (ag_c > 0.55)))
-            # Genuine untrimmed 10x R1 has a 5'-anchored CB block followed by a constant TSO/polyT/adapter (H < 1.1)
-            has_const_sep = bool(np.any(Hc[16:Lc] < 1.1))
-            starts_5p = float(np.mean(ag_c[:12])) > 0.60
+            # Genuine untrimmed barcoded R1 has a 5'-anchored CB block followed by a constant separator/TSO/polyT (H < 1.1)
+            cb_prefix = max(8, min(Lc - 1, n_cb_pos))
+            has_const_sep = bool(np.any(Hc[cb_prefix:Lc] < 1.1))
+            starts_5p = float(np.mean(ag_c[:min(cb_prefix, 12)])) > 0.60
             if np_c >= 40 and 10 <= n_cb_pos <= 26 and starts_5p and has_const_sep:
                 found_cb_stream = cand_s
                 break
@@ -453,7 +493,7 @@ def infer_chemistry(
         cb_stream = found_cb_stream
         cdna_stream = 1 - cb_stream
     else:
-        cb_stream = 0 if map_rates[0] < map_rates[1] else 1
+        cb_stream = 0 if stream_scores[0] < stream_scores[1] else 1
         cdna_stream = 1 - cb_stream
 
     # Adaptive pilot growth for high-barcode-diversity libraries (200k-1M barcodes):
@@ -576,6 +616,11 @@ def infer_chemistry(
         umi_span = max(umi_spans, key=lambda sp: sp[1] - sp[0]) if umi_spans else None
     cb_len = sum(b - a for a, b in cb_spans)
     umi_len = (umi_span[1] - umi_span[0]) if umi_span else 0
+    if cb_len <= 0:
+        raise ValueError(
+            "VERNIER blind chemistry detection could not identify a cell barcode span in the technical read "
+            "(cb_len=0). Provide a declarative --seqspec YAML file or an explicit ChemistrySpec."
+        )
     return ChemistrySpec(
         mode="combinatorial" if len(cb_spans) > 1 else "standard_droplet",
         cb_stream=cb_stream,

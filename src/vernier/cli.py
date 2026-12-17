@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from .chemistry import infer_chemistry
+from .seqspec_io import export_seqspec
 from .pipeline import Vernier
 
 
@@ -37,6 +38,7 @@ def main(argv=None) -> int:
 
     p_det = sub.add_parser("detect-chemistry", help="Auto-detect chemistry & barcode/UMI geometry from raw FASTQs")
     p_det.add_argument("--index", default=None)
+    p_det.add_argument("--export-seqspec", default=None, help="Write detected chemistry to a seqspec YAML file")
     p_det.add_argument("fastqs", nargs="+")
 
     p_map = sub.add_parser("map", help="Zero-flag splice-aware alignment and coupled per-cell quantification to AnnData (.h5ad)")
@@ -46,6 +48,9 @@ def main(argv=None) -> int:
     p_map.add_argument("--strand", default="auto", choices=["auto", "forward", "reverse", "unstranded"])
     p_map.add_argument("--max-reads", type=int, default=0)
     p_map.add_argument("--sam", default="")
+    p_map.add_argument("--seqspec", default=None, help="Declarative seqspec YAML file overriding blind chemistry detection")
+    p_map.add_argument("--export-seqspec", default=None, help="Write active/inferred chemistry to a seqspec YAML file")
+    p_map.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification")
     p_map.add_argument("--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
     p_map.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
     p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s): `R1 R2`, comma-separated multi-lane `L1_R1,L2_R1 L1_R2,L2_R2`, or long-read file(s)")
@@ -57,13 +62,23 @@ def main(argv=None) -> int:
     elif args.cmd == "detect-chemistry":
         idx = Vernier.load_index(args.index).index if args.index else None
         spec = infer_chemistry(args.fastqs, native_index=idx)
+        if args.export_seqspec:
+            export_seqspec(spec, args.fastqs, args.export_seqspec)
         print(json.dumps(spec.to_dict(), indent=2))
     elif args.cmd == "map":
         fq_arg = _parse_cli_fastqs(args.fastqs, args.r1, args.r2)
         v = Vernier.load_index(args.index, n_threads=args.threads)
-        adata = v.map_and_quantify(fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam)
-        adata.uns.pop("vernier_isoform_matrix", None)
+        adata = v.map_and_quantify(
+            fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
+            seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
+        )
+        iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
+        tx_ids = adata.uns.pop("vernier_tx_ids", None)
         adata.write_h5ad(args.output)
+        if args.isoforms and iso_mat is not None:
+            import anndata as ad, pandas as pd
+            ad_iso = ad.AnnData(X=iso_mat, obs=adata.obs.copy(), var=pd.DataFrame(index=tx_ids))
+            ad_iso.write_h5ad(args.isoforms)
         print(json.dumps({"shape": list(adata.shape), "chemistry": adata.uns["vernier_chemistry"],
                           "mapping": adata.uns["vernier_mapping_stats"]}, indent=2))
     return 0

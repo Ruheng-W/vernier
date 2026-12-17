@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-pass, 100% programmatic, zero-literal benchmark suite for VERNIER v0.2.0.
+"""Single-pass, Programmatic ground-truth & PBMC 2M benchmark suite for VERNIER v0.3.0.
 
 Measures VERNIER head-to-head against real installed STARsolo/STARlong 2.7.10b,
 kallisto 0.52.0 | bustools 0.45.1, piscem 0.25.0 | alevin-fry 0.19.0, and minimap2 2.31.
@@ -333,15 +333,15 @@ def compute_quantification_ablation() -> dict:
 
 
 def main():
-    numbers: dict = {"version": "0.2.0", "genome": "GRCh38 + GENCODE v46"}
+    numbers: dict = {"version": "0.3.0", "genome": "GRCh38 + GENCODE v46"}
 
     # 1. FULL 3.1 Gbp HUMAN GRCh38 INDEX BUILD + CLEAN SUBPROCESS LOAD VmHWM (100% live!)
     print("=== 1. FULL GRCh38 INDEX BUILD & LIVE SUBPROCESS VmHWM ===", flush=True)
-    grch_idx = Path("benchmark_data/grch38_v020.vidx")
+    grch_idx = Path("benchmark_data/grch38_v030.vidx")
     rc_b, t_b, rss_b = run_timed_vmhwm([
         sys.executable, "-c",
         "from vernier import Vernier; Vernier.from_reference('benchmark_data/refs/human_grch38/genome.fa', "
-        "'benchmark_data/refs/human_grch38/genes.gtf', n_threads=32, save_index_path='benchmark_data/grch38_v020.vidx')"
+        "'benchmark_data/refs/human_grch38/genes.gtf', n_threads=32, save_index_path='benchmark_data/grch38_v030.vidx')"
     ])
     assert rc_b == 0, f"GRCh38 build failed rc={rc_b}"
     load_json = Path("benchmark_data/grch38_load_live.json")
@@ -380,7 +380,7 @@ def main():
 
     # 2. GROUND-TRUTH ALIGNMENT (FRESH FROM SHIPPED LIBRARY! + minimap2 splice:sr + STAR + STARlong!)
     print("\n=== 2. GROUND-TRUTH SPLICE / MICROEXON / LONG-READ / VARIANT / DECOY ===", flush=True)
-    gt_dir = Path("benchmark_data/bench_gt_v020")
+    gt_dir = Path("benchmark_data/bench_gt_v030")
     gt_dir.mkdir(exist_ok=True)
     v_masked = Vernier.from_reference(SHARED / "references/human_mini/genome.fa", DATA / "genes_masked20.gtf", n_threads=32)
     for key, fq in [("sr", "test2_short_splice.fastq"), ("lr", "test3_long_splice.fastq"),
@@ -458,7 +458,7 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
 
     # Meniscus handoff + real umap-learn PCA-2 embedding on ALL called PBMCs
     import meniscus, umap
-    cell_mask = (ad_v.obs["p_cell"].values > 0.5) & (ad_v.obs["n_umis"].values >= 80)
+    cell_mask = ad_v.obs["p_cell"].values >= 0.5
     ad_cells = ad_v[cell_mask].copy(); ad_empty = ad_v[~cell_mask].copy()
     t0_m = time.perf_counter()
     ad_men = meniscus.Meniscus(device="cuda" if gpu_available() else "cpu", seed=0).fit_transform(ad_cells, empty_adata=ad_empty)
@@ -665,7 +665,7 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
 
     # 5. 100% PROGRAMMATIC BLIND ZERO-FLAG CHEMISTRY SCORECARD (11 SYNTHETIC + 4 REAL scRNA-seq + REAL SHA-256 SEAL CHECK!)
     print("\n=== 5. PROGRAMMATIC BLIND CHEMISTRY SCORECARD & SEALED BLIND VERIFICATION ===", flush=True)
-    v_mini = Vernier.load_index("benchmark_data/human_mini_v020.vidx", n_threads=32)
+    v_mini = Vernier.load_index("benchmark_data/human_mini_v030.vidx", n_threads=32)
     chem_rows = []
     for d in sorted((DATA / "test6_chemistry").iterdir()):
         if not d.is_dir(): continue

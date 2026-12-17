@@ -744,5 +744,177 @@
     "gpu_h100_m_lookups_per_sec": 30.05,
     "speedup_vs_32core_cpu": 0.87,
     "bit_exact_parity": true
+  },
+  "v0.3.0": {
+    "version": "0.3.0",
+    "grch38_ver4": {
+      "build_sec": 38.71,
+      "build_wall_sec": 39.86,
+      "disk_gb": 2.959,
+      "mem_bytes": 2937568208,
+      "n_splice_edges": 404118
+    },
+    "pbmc_2m_32t": {
+      "wall_sec": 16.48,
+      "map_sec": 14.2,
+      "quant_sec": 1.15,
+      "peak_vmhwm_gb": 6.692,
+      "n_obs": 92217,
+      "n_cells_called": 1228,
+      "cell_umi_r_vs_starsolo_em": 0.99984,
+      "pseudobulk_all_genes_r": 0.9547,
+      "pseudobulk_star_expr_r": 0.9715,
+      "pseudobulk_spearman_rho": 0.9428,
+      "paralogs_exonic": {
+        "RPL21": 1655.6,
+        "RPL21P16": 1593.4,
+        "RPS2": 3621.5,
+        "RPS2P5": 1027.4,
+        "RPL9": 439.5,
+        "RPL9P7": 888.7,
+        "RPS27": 3865.8,
+        "RPS27P4": 744.0
+      },
+      "determinism_400k_12t_vs_5t_max_diff": 0.0,
+      "determinism_400k_n_obs": 26454
+    },
+    "scale_proof": {
+      "pbmc_20m_10lanes_grch38": {
+        "reads": 20000000,
+        "mapped": 19357400,
+        "spilled": true,
+        "wall_sec": 162.74,
+        "map_sec": 148.39,
+        "quant_sec": 4.9,
+        "peak_vmhwm_gb": 6.956
+      },
+      "quant_500m_records_300k_barcodes": {
+        "records": 500000000,
+        "barcodes": 299989,
+        "nnz_X": 104266736,
+        "spilled": true,
+        "stream_sec": 38.54,
+        "quant_sec": 128.0,
+        "peak_vmhwm_gb": 6.845,
+        "leaked_temp_files": 0
+      },
+      "ont_err12185721_full_656k": {
+        "reads": 656225,
+        "mapped": 610894,
+        "map_pct": 93.09,
+        "align_sec": 93.28,
+        "peak_vmhwm_gb": 9.626
+      }
+    },
+    "ground_truth_human_mini_ver4": {
+      "short_read": {
+        "annot_junc": {
+          "map_pct": 98.09,
+          "junc_prec_pct": 99.67,
+          "junc_rec_pct": 71.91,
+          "junc_f1_pct": 83.54
+        },
+        "novel_junc": {
+          "map_pct": 96.79,
+          "junc_prec_pct": 99.49,
+          "junc_rec_pct": 41.76,
+          "junc_f1_pct": 58.82
+        },
+        "microexon_novel": {
+          "map_pct": 100.0,
+          "junc_prec_pct": 98.67,
+          "junc_rec_pct": 94.87,
+          "junc_f1_pct": 96.73
+        },
+        "microexon_annot": {
+          "map_pct": 96.99,
+          "junc_prec_pct": 98.42,
+          "junc_rec_pct": 93.61,
+          "junc_f1_pct": 95.95
+        },
+        "unspliced_intron": {
+          "map_pct": 93.3,
+          "false_junc_pct": 2.76
+        }
+      },
+      "overhangs_exact_jrec_pct": {
+        "4": 38.59,
+        "6": 39.76,
+        "8": 59.6,
+        "12": 94.02,
+        "16": 95.94
+      },
+      "long_read": {
+        "hifi_0.3pct": {
+          "map_pct": 100.0,
+          "junc_prec_pct": 98.19,
+          "junc_rec_pct": 94.57,
+          "junc_f1_pct": 96.34
+        },
+        "ont_4pct": {
+          "map_pct": 100.0,
+          "junc_prec_pct": 97.99,
+          "junc_rec_pct": 97.92,
+          "junc_f1_pct": 97.95
+        },
+        "ont_10pct": {
+          "map_pct": 100.0,
+          "junc_prec_pct": 96.29,
+          "junc_rec_pct": 95.84,
+          "junc_f1_pct": 96.07
+        }
+      },
+      "variants": {
+        "het_snv_alt_pct": 50.17,
+        "del3_map_pct": 99.15,
+        "del3_exact_3d_pct": 98.31
+      },
+      "decoy_fp": {
+        "n_fp": 35,
+        "n_total": 1100,
+        "fp_pct": 3.182,
+        "non_repeat_n_fp": 0,
+        "non_repeat_n_total": 900,
+        "non_repeat_fp_pct": 0.0
+      },
+      "polya_5k_fp": {
+        "mini_ver4": 0,
+        "grch38_ver4": 0
+      },
+      "cigar_inconsistent": {
+        "short_read": 0,
+        "long_read": 0
+      }
+    },
+    "real_sra_cell_caller": {
+      "SRX18945634_mouse_skin_1.42M": {
+        "author_cells": 1797,
+        "called_v023": 96553,
+        "called_v030": 2709,
+        "author_recall": 1797,
+        "ambient_gems_preserved": 72664
+      },
+      "SRX15182493_human_skin_640k": {
+        "author_cells": 3484,
+        "called_v023": 141785,
+        "called_v030": 3535
+      },
+      "SRR9000480_dropseq_50k": {
+        "cb_spans": [
+          [
+            0,
+            12
+          ]
+        ],
+        "umi_span": [
+          12,
+          20
+        ],
+        "cb_len": 12,
+        "umi_len": 8,
+        "mapped_reads": 46682,
+        "total_umis": 38294
+      }
+    }
   }
 }

@@ -1,4 +1,4 @@
-"""High-level VERNIER v0.2.3 API: Reference Indexing, Blind Chemistry Detection, Splice Alignment & Native C++20 Quantification."""
+"""High-level VERNIER v0.3.0 API: Reference Indexing, Blind Chemistry Detection, Splice Alignment & Native C++20 Quantification."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,6 +6,7 @@ from typing import Sequence
 
 from ._native_bridge import NativeIndex
 from .chemistry import ChemistrySpec, infer_chemistry
+from .seqspec_io import export_seqspec, load_seqspec
 
 
 class Vernier:
@@ -55,6 +56,9 @@ class Vernier:
         whitelist: set[str] | None = None,
         max_reads: int = 0,
         out_sam: str | Path = "",
+        seqspec: str | Path | None = None,
+        export_seqspec_path: str | Path | None = None,
+        compute_isoforms: bool = False,
     ):
         """End-to-end zero-flag native C++20/OpenMP mapping and quantification returning an ambient-preserving AnnData."""
         strand_map = {"auto": 99, "forward": 1, "reverse": -1, "unstranded": 0}
@@ -78,7 +82,14 @@ class Vernier:
             detect_pair = [fq_list[0]]
             is_paired = False
 
-        chem = chemistry or self.detect_chemistry(detect_pair)
+        if chemistry is not None:
+            chem = chemistry
+        elif seqspec is not None:
+            chem = load_seqspec(seqspec)
+        else:
+            chem = self.detect_chemistry(detect_pair)
+        if export_seqspec_path is not None:
+            export_seqspec(chem, detect_pair, export_seqspec_path)
         genes_meta, txs_meta = self.index.load_gene_and_tx_metadata()
 
         if is_paired:
@@ -100,6 +111,7 @@ class Vernier:
                 max_reads=max_reads,
                 n_threads=self.n_threads,
                 out_sam=out_sam,
+                compute_isoforms=compute_isoforms,
             )
         else:
             adata, map_stats = self.index.map_and_quantify_long_native(
@@ -113,6 +125,7 @@ class Vernier:
                 protocol_strand=p_strand,
                 max_reads=max_reads,
                 n_threads=self.n_threads,
+                compute_isoforms=compute_isoforms,
             )
 
         adata.uns["vernier_chemistry"] = chem.to_dict()

@@ -484,8 +484,8 @@ def quantify_molecules(
                         union_g.update(gt)
                     eff_g = tuple(sorted(union_g))
                 eq_tot[eff_g] += 1.0
-                if sv[0] > 0: eq_s[eff_g] += 1.0
-                elif sv[1] > 0: eq_u[eff_g] += 1.0
+                if sv[0] > 0 and sv[1] == 0: eq_s[eff_g] += 1.0
+                elif sv[1] > 0 and sv[0] == 0: eq_u[eff_g] += 1.0
                 else: eq_a[eff_g] += 1.0
                 if tts:
                     t_inter = set(tts[0])
@@ -533,7 +533,7 @@ def quantify_molecules(
             for g in list(g_tot.keys()):
                 u_obs = g_tot[g]
                 if u_obs > 0.01 * m_eff:
-                    u_corr = -m_eff * math.log(max(1e-6, 1.0 - min(0.999, u_obs / m_eff)))
+                    u_corr = -m_eff * math.log(max(1e-6, 1.0 - min(u_obs, m_eff - 1.0) / m_eff))
                     ratio = u_corr / max(1e-9, u_obs)
                     g_tot[g] = u_corr
                     if g in g_spl: g_spl[g] *= ratio
@@ -553,33 +553,38 @@ def quantify_molecules(
         for ti, val in sorted(t_tot.items()):
             iso_r.append(ci); iso_c.append(ti); iso_v.append(val)
 
-    # Calibrated 2-component GMM soft cell posterior p_cell (never hard-truncates ambient droplets!)
-    log_u = np.log10(np.maximum(obs_umis, 1.0))
-    if n_cells >= 20 and float(log_u.max() - log_u.min()) > 0.5:
-        mu_lo = float(np.percentile(log_u, 20))
-        mu_hi = float(np.percentile(log_u, 98))
-        sd_lo = sd_hi = max(0.25, float(np.std(log_u)) * 0.5)
-        pi_hi = 0.05
-        p_cell = np.zeros(n_cells, dtype=np.float64)
-        for _ in range(30):
-            ll_hi = np.log(max(1e-6, pi_hi)) - 0.5 * ((log_u - mu_hi) / sd_hi) ** 2 - math.log(sd_hi)
-            ll_lo = np.log(max(1e-6, 1.0 - pi_hi)) - 0.5 * ((log_u - mu_lo) / sd_lo) ** 2 - math.log(sd_lo)
-            m = np.maximum(ll_hi, ll_lo)
-            p_cell = np.exp(ll_hi - m) / (np.exp(ll_hi - m) + np.exp(ll_lo - m))
-            w_hi = float(p_cell.sum()) + 1e-6
-            w_lo = float((1.0 - p_cell).sum()) + 1e-6
-            mu_hi = float(np.sum(p_cell * log_u) / w_hi)
-            mu_lo = float(np.sum((1.0 - p_cell) * log_u) / w_lo)
-            sd_hi = max(0.15, math.sqrt(float(np.sum(p_cell * (log_u - mu_hi) ** 2) / w_hi)))
-            sd_lo = max(0.15, math.sqrt(float(np.sum((1.0 - p_cell) * (log_u - mu_lo) ** 2) / w_lo)))
-            pi_hi = float(np.clip(w_hi / n_cells, 1e-4, 0.99))
-            if mu_hi < mu_lo:
-                mu_hi, mu_lo = mu_lo, mu_hi
-                sd_hi, sd_lo = sd_lo, sd_hi
-                pi_hi = 1.0 - pi_hi
-                p_cell = 1.0 - p_cell
-    else:
-        p_cell = np.ones(n_cells, dtype=np.float64)
+    # Strictly Scale-Invariant Zipf-Critical Log-Rank Inflection Cell Caller (matches native C++20 path)
+    p_cell = np.ones(n_cells, dtype=np.float64)
+    if n_cells >= 20:
+        u_desc = np.sort(np.maximum(1.0, obs_umis.astype(np.float64)))[::-1]
+        r_min = min(10, n_cells - 1)
+        t_lo, t_hi = np.log10(float(r_min)), np.log10(float(n_cells))
+        if t_hi > t_lo + 0.05:
+            G = 200
+            tg = np.linspace(t_lo, t_hi, G)
+            ridx = np.clip(np.round(10.0 ** tg).astype(int) - 1, 0, n_cells - 1)
+            yg = np.log10(u_desc[ridx])
+            ks = np.arange(-12, 13)
+            kern = np.exp(-0.5 * (ks / 4.0) ** 2); kern /= kern.sum()
+            ysm = np.convolve(np.pad(yg, 12, mode="edge"), kern, mode="valid")
+            sl = -np.gradient(ysm, tg)
+            y_max, y_min = float(ysm[0]), float(ysm[-1])
+            y_span = max(0.1, y_max - y_min)
+            best_sc, best_y, best_w = -1.0, 0.0, 0.1
+            for i in range(2, G - 2):
+                if sl[i] > sl[i - 1] and sl[i] >= sl[i + 1] and sl[i] > 1.0:
+                    jl, jr = i, i
+                    while jl > 0 and sl[jl] > 0.5: jl -= 1
+                    while jr < G - 1 and sl[jr] > 0.5: jr += 1
+                    rel_mid = float(np.clip((ysm[i] - y_min) / y_span, 0.0, 1.0))
+                    sc = float(sl[i]) * rel_mid * rel_mid
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_y = float(ysm[i])
+                        best_w = max(0.05, 0.25 * max(0.05, float(ysm[jl] - ysm[jr])))
+            if best_sc > 0.0:
+                xi = np.log10(np.maximum(1.0, obs_umis.astype(np.float64)))
+                p_cell = 1.0 / (1.0 + np.exp(np.clip((best_y - xi) / best_w, -50.0, 50.0)))
 
     X_tot = sp.csr_matrix((np.asarray(tot_v, dtype=np.float32), (tot_r, tot_c)), shape=(n_cells, n_genes))
     X_spl = sp.csr_matrix((np.asarray(spl_v, dtype=np.float32), (spl_r, spl_c)), shape=(n_cells, n_genes))

@@ -330,7 +330,7 @@ def test_gzip_desync_dup_contig_bitflip_and_fd_leak(tmp_path):
     g1_tx = c1[400:550] + c1[950:1150]
     rng_g = random.Random(11); cbs_g = ["".join("ACGT"[rng_g.randrange(4)] for _ in range(16)) for _ in range(10)]
     r1_txt = "".join(f"@r{i}\n{cbs_g[i%10]}" + "".join("ACGT"[rng_g.randrange(4)] for _ in range(12)) + f"\n+\n{'I'*28}\n" for i in range(400))
-    r2_txt = "".join(f"@r{i}\n{g1_tx[:90]}\n+\n{'I'*90}\n" for i in range(400))
+    r2_txt = "".join(f"@r{i}\n{g1_tx[(i*17)%160:(i*17)%160+90]}\n+\n{'I'*90}\n" for i in range(400))
     r1_gz = tmp_path / "ok_R1.fq.gz"
     r2_gz = tmp_path / "ok_R2.fq.gz"
     with gzip.open(r1_gz, "wt") as f: f.write(r1_txt)
@@ -530,3 +530,273 @@ def test_multilane_cli_matches_concatenated_paired_run(tmp_path):
     assert list(a_cat.obs_names) == list(a_ml.obs_names) == list(a_csv.obs_names)
     assert np.array_equal(a_cat.X.toarray(), a_ml.X.toarray())
     assert np.array_equal(a_cat.X.toarray(), a_csv.X.toarray())
+
+
+def test_v030_disk_spill_bit_exact_parity_and_seqspec_roundtrip(tmp_path, monkeypatch):
+    """Verify disk-sharded external spill matches in-memory quantification bit-for-bit, leaves 0 temp files, and two-way seqspec roundtrips cleanly."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(303)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(12)) for _ in range(30)]
+    r1_l, r2_l = [], []
+    for i in range(900):
+        cb = cbs[i % 30]
+        if i % 40 == 0:
+            cb = ("A" if cb[0] != "A" else "C") + cb[1:]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(8))
+        tx = g1_tx if (i // 30) % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 85)
+        r1_l.append(f"@r{i}\n{cb}{umi}\n+\n{'I'*20}\n")
+        r2_l.append(f"@r{i}\n{tx[off:off+85]}\n+\n{'I'*85}\n")
+    p1, p2 = tmp_path / "ds12_R1.fq", tmp_path / "ds12_R2.fq"
+    p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
+
+    chem = v.detect_chemistry([p1, p2])
+    assert chem.cb_spans == [(0, 12)] and chem.umi_span == (12, 20) and chem.cb_len == 12 and chem.umi_len == 8
+
+    spec_yaml = tmp_path / "dropseq.seqspec.yaml"
+    ad_mem = v.map_and_quantify([p1, p2], chemistry=chem, export_seqspec_path=spec_yaml)
+    assert spec_yaml.exists() and not ad_mem.uns["vernier_mapping_stats"]["used_disk_spill"]
+    assert "vernier_isoform_matrix" not in ad_mem.uns
+
+    spill_dir = tmp_path / "spill_tmp"
+    spill_dir.mkdir()
+    monkeypatch.setenv("VERNIER_SPILL_RECORDS", "50")
+    monkeypatch.setenv("VERNIER_TMPDIR", str(spill_dir))
+    ad_spill = v.map_and_quantify([p1, p2], seqspec=spec_yaml, compute_isoforms=True)
+    assert ad_spill.uns["vernier_mapping_stats"]["used_disk_spill"] is True
+    assert list(spill_dir.iterdir()) == [], "Spill temp files leaked!"
+    assert "vernier_isoform_matrix" in ad_spill.uns
+    assert list(ad_mem.obs_names) == list(ad_spill.obs_names)
+    assert np.array_equal(ad_mem.X.toarray(), ad_spill.X.toarray())
+    for lyr in ("spliced", "unspliced", "ambiguous"):
+        assert np.array_equal(ad_mem.layers[lyr].toarray(), ad_spill.layers[lyr].toarray())
+
+
+def test_v030_zipf_logrank_pcell_and_long_read_sense_5p(tmp_path):
+    """Verify 3-mode size-biased p_cell separates real cells from ambient GEM plateau & 1-UMI dust, and barcoded sense/5' long reads orient & demultiplex cleanly."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(404)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+
+    r1_l, r2_l = [], []
+    rid = 0
+    cell_cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(20)]
+    amb_cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(200)]
+    for cb in cell_cbs:
+        for _ in range(80):
+            umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+            tx = g1_tx if rid % 2 == 0 else g2_tx
+            off = rng.randrange(0, len(tx) - 85)
+            r1_l.append(f"@c{rid}\n{cb}{umi}\n+\n{'I'*26}\n"); r2_l.append(f"@c{rid}\n{tx[off:off+85]}\n+\n{'I'*85}\n"); rid += 1
+    for cb in amb_cbs:
+        for _ in range(10):
+            umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+            off = rng.randrange(0, len(g1_tx) - 85)
+            r1_l.append(f"@a{rid}\n{cb}{umi}\n+\n{'I'*26}\n"); r2_l.append(f"@a{rid}\n{g1_tx[off:off+85]}\n+\n{'I'*85}\n"); rid += 1
+    for _ in range(1000):
+        cb = "".join("ACGT"[rng.randrange(4)] for _ in range(16))
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        off = rng.randrange(0, len(g1_tx) - 85)
+        r1_l.append(f"@d{rid}\n{cb}{umi}\n+\n{'I'*26}\n"); r2_l.append(f"@d{rid}\n{g1_tx[off:off+85]}\n+\n{'I'*85}\n"); rid += 1
+    p1, p2 = tmp_path / "m3_1.fq", tmp_path / "m3_2.fq"
+    p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
+    ad_m3 = v.map_and_quantify([p1, p2])
+    called = set(ad_m3.obs_names[ad_m3.obs["p_cell"] >= 0.5])
+    assert set(cell_cbs).issubset(called), f"Missed true cells: {len(set(cell_cbs) & called)}/20"
+    assert len(called) <= 35, f"Ambient plateau leaked into p_cell>=0.5: called={len(called)}"
+
+    anc = "CTACACGACGCTCTTCCGATCT"
+    tso = "TTTCTTATATGGG"
+    lr_cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(30)]
+    lr_lines = []
+    for i in range(600):
+        cb = lr_cbs[i % 30]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx_full = g1_tx if (i // 30) % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx_full) - 250)
+        tx = tx_full[off:off+250]
+        full = anc + cb + umi + tso + tx
+        rc_tbl = str.maketrans("ACGT", "TGCA")
+        read = full.translate(rc_tbl)[::-1]
+        lr_lines.append(f"@lr{i}\n{read}\n+\n{'I'*len(read)}\n")
+    for i in range(20):
+        lr_lines.append(f"@ua{i}\n{g1_tx}\n+\n{'I'*len(g1_tx)}\n")
+    lr_fq = tmp_path / "lr_5p_sense.fq"
+    lr_fq.write_text("".join(lr_lines))
+    chem_lr = v.detect_chemistry([lr_fq])
+    assert chem_lr.mode == "long_read_single" and chem_lr.cb_len == 16 and chem_lr.umi_len == 10 and tso in chem_lr.anchor_seq
+    ad_lr = v.map_and_quantify([lr_fq], chemistry=chem_lr)
+    assert "UNANCHORED" not in set(ad_lr.obs_names)
+    assert ad_lr.uns["vernier_mapping_stats"]["unanchored_reads"] == 20
+    assert ad_lr.n_obs == 30 and ad_lr.X.sum() >= 560
+
+
+def test_v030_audit_regressions_isoform_abi_seqspec_polya_longread_and_determinism(tmp_path, monkeypatch):
+    """Verify paired C-ABI compute_isoforms=False leaves C++ X_iso empty, published P5+TruSeq seqspec + swapped cb_stream=1 + no-PyYAML fallback, poly-A specificity, clean 3' UMI-ending-T long reads, and 1-N barcode read-order determinism."""
+    import ctypes, sys, vernier
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(707)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(15)]
+    r1_l, r2_l = [], []
+    for i in range(450):
+        cb = cbs[i % 15]
+        if i % 30 == 0:
+            cb = cb[:4] + "N" + cb[5:]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if (i // 15) % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 85)
+        r1_l.append(f"@r{i}\n{cb}{umi}\n+\n{'I'*26}\n")
+        r2_l.append(f"@r{i}\n{tx[off:off+85]}\n+\n{'I'*85}\n")
+    p1, p2 = tmp_path / "abi_R1.fq", tmp_path / "abi_R2.fq"
+    p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
+
+    seen_iso_nnz = []
+    orig_clear = v.index._lib.vernier_clear_quant
+    def _spy_clear(h):
+        nr, nc, nnz = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint64()
+        ip, ix, da = ctypes.POINTER(ctypes.c_int64)(), ctypes.POINTER(ctypes.c_int32)(), ctypes.POINTER(ctypes.c_float)()
+        v.index._lib.vernier_get_quant_csr(h, 4, ctypes.byref(nr), ctypes.byref(nc), ctypes.byref(nnz), ctypes.byref(ip), ctypes.byref(ix), ctypes.byref(da))
+        seen_iso_nnz.append(int(nnz.value))
+        orig_clear(h)
+    monkeypatch.setattr(v.index._lib, "vernier_clear_quant", _spy_clear)
+    ad_noiso = v.map_and_quantify([p1, p2], compute_isoforms=False)
+    assert seen_iso_nnz[-1] == 0, f"C++ built X_iso with nnz={seen_iso_nnz[-1]} despite compute_isoforms=False!"
+    ad_withiso = v.map_and_quantify([p1, p2], compute_isoforms=True)
+    assert "vernier_isoform_matrix" in ad_withiso.uns and ad_withiso.uns["vernier_isoform_matrix"].nnz > 0
+
+    perm_idx = list(range(len(r1_l))); rng.shuffle(perm_idx)
+    p1s, p2s = tmp_path / "shuf_R1.fq", tmp_path / "shuf_R2.fq"
+    p1s.write_text("".join(r1_l[k] for k in perm_idx)); p2s.write_text("".join(r2_l[k] for k in perm_idx))
+    chem_abi = v.detect_chemistry([p1, p2])
+    ad_shuf = v.map_and_quantify([p1s, p2s], chemistry=chem_abi)
+    assert list(ad_noiso.obs_names) == list(ad_shuf.obs_names)
+    assert np.array_equal(ad_noiso.X.toarray(), ad_shuf.X.toarray())
+
+    pub_yaml = tmp_path / "pub_10xv3.seqspec.yaml"
+    pub_yaml.write_text(
+        "!Assay\nseqspec_version: 0.3.0\nmodalities:\n  - rna\nsequence_spec:\n"
+        "  - !Read\n    read_id: R1\n    modality: rna\n    primer_id: truseq_r1\n"
+        "  - !Read\n    read_id: R2\n    modality: rna\n    primer_id: truseq_r2\n"
+        "library_spec:\n  - !Region\n    region_id: rna\n    regions:\n"
+        "      - !Region\n        region_id: p5\n        region_type: illumina_p5\n        min_len: 29\n"
+        "      - !Region\n        region_id: truseq_r1\n        region_type: truseq_read1\n        min_len: 29\n"
+        "      - !Region\n        region_id: barcode\n        region_type: barcode\n        min_len: 16\n"
+        "      - !Region\n        region_id: umi\n        region_type: umi\n        min_len: 12\n"
+        "      - !Region\n        region_id: cdna\n        region_type: cdna\n        min_len: 90\n"
+    )
+    swapped_spec = vernier.ChemistrySpec(mode="standard_droplet", cb_stream=1, cdna_stream=0, cb_spans=[(0, 16)], umi_span=(16, 26), cb_len=16, umi_len=10)
+    swapped_yaml = tmp_path / "swapped.seqspec.yaml"
+    vernier.export_seqspec(swapped_spec, [p2, p1], swapped_yaml)
+    for use_yaml in (True, False):
+        if not use_yaml:
+            monkeypatch.setitem(sys.modules, "yaml", None)
+        sp_pub = vernier.load_seqspec(pub_yaml)
+        assert sp_pub.cb_spans == [(0, 16)] and sp_pub.umi_span == (16, 28), f"Bad P5+TruSeq seqspec (yaml={use_yaml}): {sp_pub}"
+        sp_sw = vernier.load_seqspec(swapped_yaml)
+        assert sp_sw.cb_stream == 1 and sp_sw.cdna_stream == 0 and sp_sw.cb_spans == [(0, 16)] and sp_sw.umi_span == (16, 26), f"Bad swapped seqspec (yaml={use_yaml}): {sp_sw}"
+
+    anc = "CTACACGACGCTCTTCCGATCT"
+    lr_cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(30)]
+    lr_lines = []
+    for i in range(900):
+        cb = lr_cbs[i % 30]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(12))
+        if i % 3 == 0: umi = umi[:-1] + "T"
+        tx = g1_tx if (i // 30) % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 200)
+        seq = anc + cb + umi + "T" * 18 + tx[off:off+200]
+        lr_lines.append(f"@l{i}\n{seq}\n+\n{'I'*len(seq)}\n")
+    lr_fq = tmp_path / "lr_3p_umiT.fq"
+    lr_fq.write_text("".join(lr_lines))
+    chem_3p = v.detect_chemistry([lr_fq])
+    assert chem_3p.cb_len == 16 and chem_3p.umi_len == 12
+    ad_3p = v.map_and_quantify([lr_fq], chemistry=chem_3p)
+    assert ad_3p.n_obs == 30 and set(ad_3p.obs_names) == set(lr_cbs)
+
+    pa_lines = []
+    for i in range(500):
+        s = "".join("A" if rng.random() > 0.04 else "CGT"[rng.randrange(3)] for _ in range(90))
+        pa_lines.append(f"@pa{i}\n{s}\n+\n{'I'*90}\n")
+    pa_fq = tmp_path / "polya.fq"
+    pa_fq.write_text("".join(pa_lines))
+    res_pa = v.index.align_fastq(pa_fq, tmp_path / "polya.tsv", protocol_strand=0, n_threads=4)
+    assert res_pa["n_mapped"] <= 2, f"Poly-A false mappings too high: {res_pa['n_mapped']}/500"
+
+
+def test_v030_high_umi_parent_shuffle_determinism_short_anchor_and_indentless_seqspec(tmp_path, monkeypatch):
+    """Verify 100% bit-exact read-order determinism & shadow recovery for >350-mol/cell parents, 9-bp short long-read anchors, and indentless block-sequence seqspec YAML under zero-dep fallback."""
+    import sys, vernier
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(909)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+
+    parent_cb = "ACGTACGTACGTACGT"
+    r1_l, r2_l = [], []
+    mols = []
+    for i in range(360):
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 85)
+        seq = tx[off:off+85]
+        mols.append((umi, seq))
+        r1_l.append(f"@p{i}\n{parent_cb}{umi}\n+\n{'I'*26}\n")
+        r2_l.append(f"@p{i}\n{seq}\n+\n{'I'*85}\n")
+    for s_i in range(12):
+        bases = list(parent_cb)
+        bases[s_i] = {"A": "C", "C": "G", "G": "T", "T": "A"}[bases[s_i]]
+        sh_cb = "".join(bases)
+        for m_j in (200 + s_i, 250 + s_i, 300 + s_i):
+            umi, seq = mols[m_j]
+            r1_l.append(f"@s{s_i}_{m_j}\n{sh_cb}{umi}\n+\n{'I'*26}\n")
+            r2_l.append(f"@s{s_i}_{m_j}\n{seq}\n+\n{'I'*85}\n")
+    p1, p2 = tmp_path / "hi_R1.fq", tmp_path / "hi_R2.fq"
+    p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
+    chem = vernier.ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 26), cb_len=16, umi_len=10)
+    ad1 = v.map_and_quantify([p1, p2], chemistry=chem)
+    perm = list(range(len(r1_l))); rng.shuffle(perm)
+    p1s, p2s = tmp_path / "his_R1.fq", tmp_path / "his_R2.fq"
+    p1s.write_text("".join(r1_l[k] for k in perm)); p2s.write_text("".join(r2_l[k] for k in perm))
+    ad2 = v.map_and_quantify([p1s, p2s], chemistry=chem)
+    assert list(ad1.obs_names) == list(ad2.obs_names) == [parent_cb], f"Lost determinism or shadow merges: {list(ad1.obs_names)} vs {list(ad2.obs_names)}"
+    assert np.array_equal(ad1.X.toarray(), ad2.X.toarray())
+
+    anc9 = "GCTCTTCCG"
+    lr_cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(10)]
+    lr_l = []
+    for i in range(200):
+        cb = lr_cbs[i % 10]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        seq = "AAAAA" + anc9 + cb + umi + "T" * 16 + g1_tx[:200]
+        lr_l.append(f"@l9_{i}\n{seq}\n+\n{'I'*len(seq)}\n")
+    lr9 = tmp_path / "lr9.fq"
+    lr9.write_text("".join(lr_l))
+    sp9 = vernier.ChemistrySpec(mode="long_read_single", cb_stream=0, cdna_stream=0, cb_len=16, umi_len=10, anchor_seq=anc9, anchor_relative=True)
+    ad9 = v.map_and_quantify([lr9], chemistry=sp9)
+    assert set(ad9.obs_names) == set(lr_cbs), f"9-bp anchor shifted barcodes: {list(ad9.obs_names)[:3]}"
+
+    ind_yaml = tmp_path / "indentless_10xv3.yaml"
+    ind_yaml.write_text(
+        "!Assay\nseqspec_version: 0.3.0\nmodalities:\n- rna\nsequence_spec:\n"
+        "- !Read\n  read_id: R1\n  modality: rna\n  primer_id: truseq_r1\n"
+        "- !Read\n  read_id: R2\n  modality: rna\n  primer_id: truseq_r2\n"
+        "library_spec:\n- !Region\n  region_id: rna\n  regions:\n"
+        "  - !Region\n    region_id: p5\n    region_type: illumina_p5\n    min_len: 29\n"
+        "  - !Region\n    region_id: truseq_r1\n    region_type: truseq_read1\n    min_len: 29\n"
+        "  - !Region\n    region_id: cb\n    region_type: barcode\n    min_len: 16\n"
+        "  - !Region\n    region_id: umi\n    region_type: umi\n    min_len: 12\n"
+        "  - !Region\n    region_id: cdna\n    region_type: cdna\n    min_len: 90\n"
+    )
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    sp_ind = vernier.load_seqspec(ind_yaml)
+    assert sp_ind.cb_spans == [(0, 16)] and sp_ind.umi_span == (16, 28)

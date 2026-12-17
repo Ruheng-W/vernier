@@ -104,13 +104,13 @@ def get_lib() -> ctypes.CDLL:
     lib.vernier_map_and_quantify_paired.argtypes = [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
     ]
     lib.vernier_map_and_quantify_paired.restype = ctypes.c_char_p
     lib.vernier_map_and_quantify_long.argtypes = [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-        ctypes.c_uint64, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
     ]
     lib.vernier_map_and_quantify_long.restype = ctypes.c_char_p
     lib.vernier_get_quant_obs.argtypes = [
@@ -130,7 +130,10 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
         ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
     ]
+    lib.vernier_free_quant_csr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.vernier_free_quant_csr.restype = None
     lib.vernier_clear_quant.argtypes = [ctypes.c_void_p]
+    lib.vernier_clear_quant.restype = None
     lib.vernier_cpu_lookup_kmers.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64,
@@ -158,7 +161,7 @@ def _parse_json_or_raise(raw: bytes) -> dict:
 
 
 class NativeIndex:
-    """Managed handle to a native C++20 VERNIER v0.2.3 index."""
+    """Managed handle to a native C++20 VERNIER v0.3.0 index."""
 
     def __init__(self) -> None:
         self._lib = get_lib()
@@ -271,7 +274,7 @@ class NativeIndex:
         )
         return _parse_json_or_raise(res)
 
-    def _extract_native_anndata(self, genes_meta, txs_meta, umi_m_eff: float):
+    def _extract_native_anndata(self, genes_meta, txs_meta, umi_m_eff: float, compute_isoforms: bool = False):
         import anndata as ad
         import pandas as pd
 
@@ -292,26 +295,28 @@ class NativeIndex:
 
         def pull_csr(which: int) -> sp.csr_matrix:
             nr, nc, nnz = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_uint64()
-            ip_p = ctypes.POINTER(ctypes.c_int64)()
-            ix_p = ctypes.POINTER(ctypes.c_int32)()
-            dt_p = ctypes.POINTER(ctypes.c_float)()
+            ip = ctypes.POINTER(ctypes.c_int64)()
+            ix = ctypes.POINTER(ctypes.c_int32)()
+            da = ctypes.POINTER(ctypes.c_float)()
             self._lib.vernier_get_quant_csr(
-                self._h, which, ctypes.byref(nr), ctypes.byref(nc), ctypes.byref(nnz),
-                ctypes.byref(ip_p), ctypes.byref(ix_p), ctypes.byref(dt_p),
+                self._h, int(which), ctypes.byref(nr), ctypes.byref(nc), ctypes.byref(nnz),
+                ctypes.byref(ip), ctypes.byref(ix), ctypes.byref(da),
             )
             nrows, ncols, nz = int(nr.value), int(nc.value), int(nnz.value)
             if nrows == 0 or nz == 0:
+                self._lib.vernier_free_quant_csr(self._h, int(which))
                 return sp.csr_matrix((nrows, ncols), dtype=np.float32)
-            indptr = np.ctypeslib.as_array(ip_p, shape=(nrows + 1,)).copy()
-            indices = np.ctypeslib.as_array(ix_p, shape=(nz,)).copy()
-            data = np.ctypeslib.as_array(dt_p, shape=(nz,)).copy()
+            indptr = np.ctypeslib.as_array(ip, shape=(nrows + 1,)).copy()
+            indices = np.ctypeslib.as_array(ix, shape=(nz,)).copy()
+            data = np.ctypeslib.as_array(da, shape=(nz,)).copy()
+            self._lib.vernier_free_quant_csr(self._h, int(which))
             return sp.csr_matrix((data, indices, indptr), shape=(nrows, ncols))
 
         X_tot = pull_csr(0)
         X_spl = pull_csr(1)
         X_uns = pull_csr(2)
         X_amb = pull_csr(3)
-        X_iso = pull_csr(4)
+        X_iso = pull_csr(4) if compute_isoforms else None
 
         if n > 0:
             obs_df = pd.DataFrame(
@@ -341,8 +346,9 @@ class NativeIndex:
         adata.layers["spliced"] = X_spl
         adata.layers["unspliced"] = X_uns
         adata.layers["ambiguous"] = X_amb
-        adata.uns["vernier_isoform_matrix"] = X_iso
-        adata.uns["vernier_tx_ids"] = [t[0] if isinstance(t, tuple) else t for t in txs_meta]
+        if X_iso is not None:
+            adata.uns["vernier_isoform_matrix"] = X_iso
+            adata.uns["vernier_tx_ids"] = [t[0] if isinstance(t, tuple) else t for t in txs_meta]
         adata.uns["vernier_umi_m_eff"] = float(umi_m_eff)
         return adata
 
@@ -361,6 +367,7 @@ class NativeIndex:
         max_reads: int = 0,
         n_threads: int = 0,
         out_sam: str | Path = "",
+        compute_isoforms: bool = False,
     ):
         r1_s = ";".join(str(p) for p in r1_paths)
         r2_s = ";".join(str(p) for p in r2_paths)
@@ -378,9 +385,10 @@ class NativeIndex:
                 cb_s.encode(), umi_s.encode(), anchor_spec.encode(),
                 wl_tmp.encode(), int(protocol_strand), ctypes.c_uint64(max_reads),
                 int(n_threads), str(out_sam).encode(),
+                1 if compute_isoforms else 0,
             )
             stats = _parse_json_or_raise(res)
-            adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0))
+            adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0), compute_isoforms=compute_isoforms)
             return adata, stats
         finally:
             if td_ctx is not None:
@@ -398,6 +406,7 @@ class NativeIndex:
         protocol_strand: int = 99,
         max_reads: int = 0,
         n_threads: int = 0,
+        compute_isoforms: bool = False,
     ):
         fq_s = ";".join(str(p) for p in fq_paths)
         wl_tmp = ""
@@ -410,9 +419,10 @@ class NativeIndex:
             res = self._lib.vernier_map_and_quantify_long(
                 self._h, fq_s.encode(), anchor_seq.encode(), int(cb_len), int(umi_len),
                 wl_tmp.encode(), int(protocol_strand), ctypes.c_uint64(max_reads), int(n_threads),
+                1 if compute_isoforms else 0,
             )
             stats = _parse_json_or_raise(res)
-            adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0))
+            adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0), compute_isoforms=compute_isoforms)
             return adata, stats
         finally:
             if td_ctx is not None:
