@@ -1,5 +1,8 @@
 # VERNIER (`vernier-sc`)
 
+
+https://github.com/user-attachments/assets/ef5f24b3-3446-48e9-96f6-bd140c9bcd3f
+
 **Universal zero-tuning-knob single-cell read mapper and quantifier** — unifying blind sequencing-chemistry auto-detection, compact whole-genome splice-aware short- and long-read alignment, native C++20/OpenMP whitelist-free barcode deconvolution and coupled per-cell EM quantification, and direct ambient-preserving handoff into [`Meniscus`](https://github.com/openevidence/meniscus).
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/vernier/blob/main/paper/VERNIER.pdf)
